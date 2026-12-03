@@ -4,7 +4,9 @@
 // archivierten Exporte. Was markiert wird und warum: lib/server/events/
 // typo3-state-backfill.ts. Erwartet sind zwölf uids (LEGACY_WITHDRAWN_UIDS).
 //
-// Voraussetzung: Migration 20261203000001_events_typo3_state.sql ist angewandt.
+// Für --apply muss Migration 20261203000001_events_typo3_state.sql angewandt
+// sein. Der Trockenlauf geht auch vorher: er rechnet dann mit dem Stand direkt
+// nach der Migration, in dem jede Zeile 'active' ist.
 //
 // Archive holen (auf der Box nur lesen), in ein eigenes, leeres Verzeichnis:
 //   mkdir ~/oeaw-exports-archiv
@@ -180,11 +182,19 @@ async function main(): Promise<void> {
 
   const uids = candidateUids(replay.last, only);
   const inUids = uids.length > 0 ? inArray(events.webdbUid, uids) : sql`false`;
-  const loadRows = async (tx: Tx, lock: boolean): Promise<BackfillRow[]> => {
+  /** Gibt es die Spalte schon? Vor der Migration geht nur der Trockenlauf: er
+   *  rechnet mit dem Stand direkt danach, in dem jede Zeile 'active' ist. */
+  const hasStateColumn = async (tx: Tx): Promise<boolean> => {
+    const [r] = await tx.execute<{ n: number }>(sql`
+      SELECT count(*)::int AS n FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'events' AND column_name = 'typo3_state'`);
+    return (r?.n ?? 0) > 0;
+  };
+  const loadRows = async (tx: Tx, lock: boolean, withState: boolean): Promise<BackfillRow[]> => {
     const q = tx
       .select({
         uid: events.webdbUid,
-        state: events.typo3State,
+        state: withState ? events.typo3State : sql<string>`'active'`,
         syncedAt: sql<number | null>`extract(epoch from ${events.syncedAt})::float8`,
         eventAt: sql<string>`to_char(${events.eventAt} AT TIME ZONE 'Europe/Vienna', 'DD.MM.YYYY, HH24:MI')`,
         title: events.title,
@@ -193,7 +203,7 @@ async function main(): Promise<void> {
       })
       .from(events)
       // Ohne --uids auch alle schon markierten Zeilen, für den Abgleich mit dem Archiv.
-      .where(only ? inUids : or(inUids, ne(events.typo3State, 'active')));
+      .where(only || !withState ? inUids : or(inUids, ne(events.typo3State, 'active')));
     const rows = lock ? await q.for('update') : await q;
     return rows.map((r) => ({ ...r, state: r.state as Typo3State }));
   };
@@ -204,9 +214,19 @@ async function main(): Promise<void> {
       .join(',');
 
   // 1. Plan, lesend.
-  const plan = await db.transaction(async (tx) => planOf(await loadRows(tx, false)), {
-    accessMode: 'read only',
-  });
+  const { plan, migrated } = await db.transaction(
+    async (tx) => {
+      const migrated = await hasStateColumn(tx);
+      return { plan: planOf(await loadRows(tx, false, migrated)), migrated };
+    },
+    { accessMode: 'read only' },
+  );
+  if (!migrated) {
+    log(
+      'Hinweis: Spalte events.typo3_state fehlt, Migration 20261203000001 ist noch nicht angewandt. ' +
+        'Der Trockenlauf rechnet mit dem Stand direkt danach: jede Zeile active.',
+    );
+  }
   log();
   log(`Plan (${plan.length} Einträge, Wächter-Toleranz ${graceHours} h):`);
   for (const e of plan) printEntry(e);
@@ -233,8 +253,14 @@ async function main(): Promise<void> {
   const writes = writesOf(plan);
   if (!apply) {
     log();
-    log(`Trockenlauf: nichts geschrieben. ${writes.length} uids würden markiert. Anwenden mit --apply.`);
+    log(
+      `Trockenlauf: nichts geschrieben. ${writes.length} uids würden markiert. ` +
+        (migrated ? 'Anwenden mit --apply.' : 'Anwenden erst nach der Migration, dann mit --apply.'),
+    );
     return;
+  }
+  if (!migrated) {
+    throw new Error('Spalte events.typo3_state fehlt: erst die Migration 20261203000001 anwenden, dann --apply');
   }
   if (writes.length === 0) {
     log('Nichts zu markieren.');
@@ -251,7 +277,7 @@ async function main(): Promise<void> {
   const shown = keyOf(plan);
   const result = await db.transaction(async (tx) => {
     await tx.execute(sql`SET LOCAL lock_timeout = '5s'`);
-    const now = planOf(await loadRows(tx, true));
+    const now = planOf(await loadRows(tx, true, true));
     if (keyOf(now) !== shown) {
       throw new Error(`Plan hat sich seit der Anzeige geändert (${keyOf(now)} statt ${shown}); nichts geschrieben`);
     }
