@@ -9,13 +9,14 @@
 // The two `db` writes below have one consumer each, so they stay inline
 // here in the feature layer.
 
-import { and, gte, notInArray, sql, type SQL } from 'drizzle-orm';
+import { and, gte, inArray, ne, notInArray, sql, type SQL } from 'drizzle-orm';
 import { db, events as eventsTable } from '@/lib/server/db';
 import {
   fetchTypo3Events,
   normalizeTypo3Event,
   type NormalizedEvent,
 } from '@/lib/server/ingest/adapters/typo3-events';
+import type { WithdrawnEvent } from '@/lib/server/ingest/adapters/typo3-events-json';
 import { fillMissingLocationsViaLlm } from './llm-extract-location';
 
 export interface EventsSyncResult {
@@ -69,6 +70,9 @@ export class EventsSyncConfigError extends Error {
 export interface EventsUpsertResult {
   imported: number;
   updated: number;
+  /** uids, die vorher als hidden/deleted markiert waren und jetzt wieder
+   *  sichtbar sind (typo3_state → 'active'). */
+  restored: number[];
 }
 
 /** Drizzle-Executor: entweder der Pool-`db` oder eine laufende Transaktion.
@@ -146,6 +150,13 @@ export interface UpsertEventsOptions {
  *  carries the current transaction id, so the same RETURNING column tells us
  *  which branch the row took.
  *
+ *  TYPO3-STATUS: jede Zeile, die hier ankommt, ist laut ihrer Quelle sichtbar.
+ *  Der Dump filtert deleted/hidden an der Quelle, der Feed-Adapter trennt sie
+ *  vorher ab (markWithdrawnEvents). Deshalb setzt der Upsert `typo3_state`
+ *  immer auf 'active' und holt damit ein früher markiertes Event zurück. Welche
+ *  das waren, sagt ein SELECT vor dem Upsert (`restored`): RETURNING sieht nur
+ *  die neuen Werte.
+ *
  *  Shared by syncUpcomingEvents (WEBDB MySQL) and scripts/import-events-json.ts
  *  (TYPO3 JSON export, Redmine #4165) so the SET list can never drift between
  *  the two ingestion paths. */
@@ -155,7 +166,16 @@ export async function upsertEvents(
   source: EventSource = 'feed',
   { bodytextRescore = BODYTEXT_RESCORE }: UpsertEventsOptions = {},
 ): Promise<EventsUpsertResult> {
-  if (normalized.length === 0) return { imported: 0, updated: 0 };
+  if (normalized.length === 0) return { imported: 0, updated: 0, restored: [] };
+  const comingBack = await executor
+    .select({ uid: eventsTable.webdbUid })
+    .from(eventsTable)
+    .where(
+      and(
+        inArray(eventsTable.webdbUid, normalized.map((e) => e.webdbUid)),
+        ne(eventsTable.typo3State, 'active'),
+      ),
+    );
   const feed = source === 'feed';
   // Der Wert, den bodytext nach dem Update hat (siehe BESTANDSSCHUTZ).
   const newBodytext = feed
@@ -182,7 +202,7 @@ export async function upsertEvents(
   )`;
   const upserted = await executor
     .insert(eventsTable)
-    .values(normalized.map((e) => ({ ...e, discoveredVia: source })))
+    .values(normalized.map((e) => ({ ...e, discoveredVia: source, typo3State: 'active' })))
     .onConflictDoUpdate({
       target: eventsTable.webdbUid,
       set: {
@@ -204,6 +224,8 @@ export async function upsertEvents(
         // den bestehenden Marker unangetastet.
         discoveredVia:
           source === 'feed' ? sql`'feed'` : sql`${eventsTable.discoveredVia}`,
+        // Siehe TYPO3-STATUS: die Quelle meldet das Event sichtbar.
+        typo3State: sql`'active'`,
         syncedAt: sql`NOW()`,
         // Re-score triggers: reset cached analysis iff content materially changed.
         analysisStatus: sql`CASE WHEN ${rescore} THEN 'pending' ELSE ${eventsTable.analysisStatus} END`,
@@ -223,7 +245,72 @@ export async function upsertEvents(
     .returning({ inserted: sql<boolean>`(xmax = 0)` });
 
   const imported = upserted.reduce((n, r) => n + (r.inserted ? 1 : 0), 0);
-  return { imported, updated: upserted.length - imported };
+  return {
+    imported,
+    updated: upserted.length - imported,
+    restored: comingBack.map((r) => r.uid).sort((a, b) => a - b),
+  };
+}
+
+export interface WithdrawnApplyResult {
+  /** Bekannte Events, deren Status dieser Lauf geändert hat. */
+  marked: WithdrawnEvent[];
+  /** Bekannte Events, die schon so markiert waren. */
+  unchanged: WithdrawnEvent[];
+  /** Unbekannte uids: werden nicht angelegt. */
+  notCreated: WithdrawnEvent[];
+}
+
+export interface MarkWithdrawnOptions {
+  /** `synced_at` mitstempeln wie upsertEvents (Default). Das Backfill-Skript
+   *  schaltet es ab: es ist kein Import, `MAX(synced_at)` soll weiter den
+   *  letzten echten Lauf zeigen. */
+  touchSyncedAt?: boolean;
+}
+
+/** Markiert Events, die der Feed als deleted oder hidden meldet, statt sie zu
+ *  löschen oder anzulegen (Fix 2026-12-03, Migration 20261203000001).
+ *
+ *  - Bekannte uid: `typo3_state` wird 'hidden' bzw. 'deleted'. Alles andere
+ *    bleibt, auch Bewertung, Entscheidung und Notizen; die Zeile fällt nur aus
+ *    Pool, Liste und Kalender. Ein späterer sichtbarer Datensatz holt sie über
+ *    upsertEvents zurück.
+ *  - Unbekannte uid: nichts. Ein Testevent oder eine gelöschte Kopie soll gar
+ *    nicht erst entstehen; die Liste `notCreated` geht in den Ingest-Report.
+ *
+ *  Erst lesen, dann schreiben (höchstens zwei UPDATEs, je Zustand eins): so
+ *  trennt das Ergebnis neu markiert, schon markiert und unbekannt, ohne
+ *  RETURNING alter Werte. Der Aufrufer bündelt beides in seiner Transaktion. */
+export async function markWithdrawnEvents(
+  withdrawn: WithdrawnEvent[],
+  executor: EventsDbExecutor = db,
+  { touchSyncedAt = true }: MarkWithdrawnOptions = {},
+): Promise<WithdrawnApplyResult> {
+  const result: WithdrawnApplyResult = { marked: [], unchanged: [], notCreated: [] };
+  if (withdrawn.length === 0) return result;
+
+  const rows = await executor
+    .select({ uid: eventsTable.webdbUid, state: eventsTable.typo3State })
+    .from(eventsTable)
+    .where(inArray(eventsTable.webdbUid, withdrawn.map((w) => w.webdbUid)));
+  const current = new Map(rows.map((r) => [r.uid, r.state]));
+  for (const w of withdrawn) {
+    const was = current.get(w.webdbUid);
+    if (was === undefined) result.notCreated.push(w);
+    else if (was === w.state) result.unchanged.push(w);
+    else result.marked.push(w);
+  }
+
+  const targets = touchSyncedAt ? [...result.marked, ...result.unchanged] : result.marked;
+  for (const state of ['hidden', 'deleted'] as const) {
+    const uids = targets.filter((w) => w.state === state).map((w) => w.webdbUid);
+    if (uids.length === 0) continue;
+    await executor
+      .update(eventsTable)
+      .set(touchSyncedAt ? { typo3State: state, syncedAt: sql`NOW()` } : { typo3State: state })
+      .where(inArray(eventsTable.webdbUid, uids));
+  }
+  return result;
 }
 
 export async function syncUpcomingEvents(

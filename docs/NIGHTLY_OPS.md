@@ -106,6 +106,42 @@ Nächte. Jetzt entscheidet nicht mehr eine einzelne Nacht, sondern:
 Die gezählte Serie steht als `report.empty_streak` im Journal. Längste real
 beobachtete Leerserie: 3 Nächte.
 
+**Events: deleted/hidden und unbekannte Felder (2026-12-03).** Der Export trägt
+je Datensatz `deleted` und `hidden` (0/1, auch als String). Bis zum 03.12. hat
+der Import beide ignoriert; Testevents und gelöschte Kopien standen dadurch als
+normale Events in Liste, Kalender und Pool. Jetzt gilt:
+
+- Ein **neuer** Datensatz mit `deleted` oder `hidden` = 1 wird nicht angelegt.
+- Ein **bekanntes** Event wird markiert, nicht gelöscht: `events.typo3_state` =
+  `hidden` bzw. `deleted` (deleted schlägt hidden). Bewertung, Entscheidung und
+  Notizen bleiben; die Zeile fällt aus Pool, Liste, Kalender und Bridge.
+- Liefert eine spätere Quelle das Event wieder sichtbar, setzt `upsertEvents` den
+  Status zurück auf `active`. Weil der Feed jede uid nur einmal bringt (Delta),
+  ist das in der Praxis ein Dump mit `--refresh`
+  (`scripts/import-events-from-dump.ts` weist darauf hin).
+- Folge des Deltas: Ein Event, das beim Anlegen verborgen ist und erst später
+  freigeschaltet wird, kommt nicht mehr über den Feed, sondern nur über einen
+  Dump. Vor dem Fix kam es sofort, aber als sichtbares Event, auch wenn es nie
+  erschienen wäre.
+- Ein Flag, das weder 0 noch 1 ist, gilt wie vor dem Fix als sichtbar und wird
+  gemeldet.
+
+Journal (`report`), nur wenn nicht leer: `withdrawn` (je Datensatz `uid`,
+`state`, `action` = `marked` | `unchanged` | `not_created`, `title`),
+`restored` (zurückgeholte uids), `unknown_fields` (Feldnamen eines Events, die
+der Adapter nicht kennt), `unknown_keys` (fremde Struktur, etwa `data.*.items`),
+`unreadable_flags`. `parsed` zählt sichtbare und zurückgezogene Datensätze; ein
+Export nur mit Zurückgezogenem ist also nicht leer. Die Response trägt dazu
+`withdrawn`, `marked`, `notCreated`, `restored` und `warnings`.
+
+Unbekannte Felder, fremde Struktur und unlesbare Flags werden zur Warnung: der
+Lauf ist angewandt, aber `degraded` (kein Alarm, keine Sentry-Meldung, eine
+Zeile im Box-Log). Was dann zu tun ist: Runbook Punkt 7.
+
+Altzeilen von vor dem Fix (12 uids, drei davon künftig) zieht
+`scripts/backfill-events-typo3-state.ts` aus den Archiven nach, mit Trockenlauf
+und nur mit OK; Ablauf im Kopf des Skripts.
+
 ## Nachtbewertung
 
 - **Routen** (Bearer `INGEST_CRON_SECRET`, gate-öffentlich, `csrf:false`):
@@ -174,7 +210,10 @@ beobachtete Leerserie: 3 Nächte.
 - `publication_scoring_candidates`: `archived=false AND analysis_status IN
   ('pending','failed') AND press_score IS NULL AND enrichment_status IN
   ('enriched','partial','failed') AND is_ita_subtree=false AND GREATEST(len(summaries…)) >= 120`.
-- `event_scoring_candidates`: `event_at >= now() AND event_score IS NULL`.
+- `event_scoring_candidates`: `event_at >= now() AND typo3_state = 'active' AND
+  event_score IS NULL`, über den Pool `event_rescore_pool` (ohne die
+  Score-Bedingung). `typo3_state` seit `20261203000001_events_typo3_state.sql`:
+  in TYPO3 gelöschte oder verborgene Events werden nicht bewertet.
 
 Konsumenten: `lib/server/analysis/scoring-adapter.ts` (non-force),
 `lib/server/events/scoring-adapter.ts` (non-force), `scripts/session-pipeline.ts`
@@ -216,6 +255,17 @@ Konsumenten: `lib/server/analysis/scoring-adapter.ts` (non-force),
 6. **401/403 in der Mail**: `INGEST_CRON_SECRET` in `/etc/oeaw-press-ingest/env`
    ≠ Coolify-Env. Angleichen. Ein 429 kann seit dem Auth-Reorder vom 2026-08-31
    nicht mehr den legitimen Cron treffen (korrektes Secret gewinnt immer).
+7. **Events `degraded`** (keine Mail, nur Box-Log und Journal): die Warnung lesen.
+   - `Unbekannte Felder im Export`: OeAW hat den Export erweitert. Das Feld ansehen
+     (`report.unknown_fields`, Rohdatei im Archiv) und entscheiden, ob der Import
+     es übernehmen soll; dann `RawJsonEvent` und `KNOWN_EVENT_FIELDS` in
+     `lib/server/ingest/adapters/typo3-events-json.ts` nachziehen. Bis dahin wird
+     es nur ignoriert, der Rest kommt an.
+   - `Unbekannte Struktur im Export`: Schlüssel außerhalb von `meta` und
+     `data.*.events`. Liegen dort Events, kommen sie nicht an: mit Florian klären.
+   - `deleted/hidden nicht lesbar`: das Flag ist weder 0 noch 1; die uids sind als
+     sichtbar übernommen. In TYPO3 prüfen und das Event bei Bedarf von Hand
+     markieren (`UPDATE events SET typo3_state = 'hidden' WHERE webdb_uid = …`).
 
 ### Scoring-Mail bekommen („[OeAW Scoring] …")
 

@@ -1,8 +1,10 @@
-import { describe, it, expect } from 'vitest';
-import { inArray, TransactionRollbackError } from 'drizzle-orm';
+import { afterAll, beforeAll, describe, it, expect } from 'vitest';
+import { inArray, sql, TransactionRollbackError } from 'drizzle-orm';
 import { db, events } from '@/lib/server/db';
 import type { NormalizedEvent } from '@/lib/server/ingest/adapters/typo3-events';
+import { runEventsImport } from '@/lib/server/ingest/run-events-import';
 import { upsertEvents, type EventsDbExecutor } from './sync';
+import { filtersForEventsTab, listEvents, listEventsInRange } from './list';
 
 /**
  * Integrationstest für Bestandsschutz und Re-Score-Schutz in upsertEvents
@@ -115,7 +117,7 @@ describe.skipIf(!isLocal)('upsertEvents gegen Postgres (lokaler Stack)', () => {
         tx,
         'feed',
       );
-      expect(res).toEqual({ imported: 0, updated: 7 });
+      expect(res).toMatchObject({ imported: 0, updated: 7 });
 
       const r = await read(tx, [1, 2, 3, 4, 5, 6, 7]);
       // 1: Text bleibt wie gespeichert, Bewertung bleibt.
@@ -186,6 +188,30 @@ describe.skipIf(!isLocal)('upsertEvents gegen Postgres (lokaler Stack)', () => {
     });
   });
 
+  it('Feed und Dump holen ein markiertes Event zurück und melden es als restored', async () => {
+    await inRollback(async (tx) => {
+      await seed(tx, [ev(41), ev(42)], 'feed');
+      await tx.execute(sql`UPDATE events SET typo3_state = 'hidden' WHERE webdb_uid = ${B + 41}`);
+      await tx.execute(sql`UPDATE events SET typo3_state = 'deleted' WHERE webdb_uid = ${B + 42}`);
+
+      const feedRes = await upsertEvents([ev(41)], tx, 'feed');
+      const dumpRes = await upsertEvents([ev(42)], tx, 'webdb_dump');
+      expect(feedRes.restored).toEqual([B + 41]);
+      expect(dumpRes.restored).toEqual([B + 42]);
+
+      const states = await tx.execute<{ webdb_uid: number; typo3_state: string; event_score: number }>(
+        sql`SELECT webdb_uid, typo3_state, event_score FROM events WHERE webdb_uid IN (${B + 41}, ${B + 42}) ORDER BY webdb_uid`,
+      );
+      // Zurück, mit Bewertung (Inhalt unverändert, kein Re-Score).
+      expect([...states]).toEqual([
+        { webdb_uid: B + 41, typo3_state: 'active', event_score: 0.42 },
+        { webdb_uid: B + 42, typo3_state: 'active', event_score: 0.42 },
+      ]);
+      // Ein zweiter Lauf meldet nichts mehr.
+      expect((await upsertEvents([ev(41)], tx, 'feed')).restored).toEqual([]);
+    });
+  });
+
   // Zuschaltbar für später: dieselben Fälle mit den beiden anderen Stufen.
   it.each([
     ['changed', { first: 'analyzed', changed: 'pending', form: 'analyzed' }],
@@ -204,5 +230,179 @@ describe.skipIf(!isLocal)('upsertEvents gegen Postgres (lokaler Stack)', () => {
       expect(r.get(32)!.status).toBe(expected.changed);
       expect(r.get(33)!.status).toBe(expected.form);
     });
+  });
+});
+
+/**
+ * deleted/hidden im Nachtexport (Fix 2026-12-03), durch den ganzen Pfad: Export
+ * → runEventsImport (Adapter, Upsert, Markieren, Journal in einer
+ * Transaktion) → Pool-Views, Liste, Kalender. Läuft nur über APIs, die es vor
+ * dem Fix schon gab; mit dem alten Code scheitert der Test deshalb an den
+ * Aussagen, nicht an einem fehlenden Import.
+ *
+ * Der Runner öffnet seine eigene Transaktion, ein Rollback wie oben geht
+ * nicht. Stattdessen eigene uids (B + 100…) und Export-Zeitstempel im Jahr 2099,
+ * vorher und nachher gelöscht.
+ */
+describe.skipIf(!isLocal)('Nachtimport gegen Postgres: deleted/hidden', () => {
+  const TS_BASE = 4_100_000_000;
+  let ts = TS_BASE;
+  const START = Math.floor((Date.now() + 30 * DAY) / 1000);
+
+  type Raw = Record<string, unknown>;
+  /** Ein Datensatz in der Form des Exports vom 2026-12-02 (15 Felder). */
+  const raw = (uid: number, over: Raw = {}): Raw => ({
+    uid: B + uid,
+    pid: 4711,
+    title: `Smoke ${uid}`,
+    datetime: START,
+    event_end: 0,
+    full_day: 0,
+    organizer_simple: null,
+    location_simple: 'Festsaal',
+    teaser: null,
+    path_segment: `smoke-${uid}`,
+    event_information: null,
+    bodytext: '<p>Text.</p>',
+    suggest_for_oeaw_web_calendar: 0,
+    deleted: 0,
+    hidden: 0,
+    ...over,
+  });
+  const night = (records: Raw[]) =>
+    runEventsImport({
+      json: {
+        meta: { generated_at_timestamp: ++ts, generated_at_readable: `smoke ${ts}` },
+        data: { ACDH: { events: records } },
+      },
+      sourceLabel: 'sync-smoke',
+    });
+
+  const uidsIn = (n: number[]) => n.map((u) => B + u);
+  const back = (rows: Iterable<{ webdb_uid: number }>) =>
+    [...rows].map((r) => r.webdb_uid - B).sort((a, b) => a - b);
+
+  async function existing(n: number[]) {
+    return back(await db.execute<{ webdb_uid: number }>(
+      sql`SELECT webdb_uid FROM events WHERE webdb_uid = ANY(${sql.param(uidsIn(n))}::int[])`,
+    ));
+  }
+  async function inView(view: 'event_scoring_candidates' | 'event_rescore_pool', n: number[]) {
+    return back(await db.execute<{ webdb_uid: number }>(
+      sql`SELECT webdb_uid FROM ${sql.raw(view)} WHERE webdb_uid = ANY(${sql.param(uidsIn(n))}::int[])`,
+    ));
+  }
+  async function inList(n: number[]) {
+    const { events: rows } = await listEvents(filtersForEventsTab('upcoming', { includeMainNews: true }));
+    return back(rows.filter((e) => uidsIn(n).includes(e.webdb_uid)));
+  }
+  async function inCalendar(n: number[]) {
+    const window = {
+      fromInstant: new Date(Date.now() + 20 * DAY).toISOString(),
+      toInstant: new Date(Date.now() + 40 * DAY).toISOString(),
+    };
+    const { events: rows } = await listEventsInRange(window, 'upcoming', { includeMainNews: true });
+    return back(rows.filter((e) => uidsIn(n).includes(e.webdb_uid)));
+  }
+  async function report(generatedAt: number) {
+    const [row] = await db.execute<{ report: Record<string, unknown> }>(
+      sql`SELECT report FROM ingest_runs WHERE feed = 'event_news_grouped' AND generated_at_timestamp = ${generatedAt}`,
+    );
+    return row?.report ?? {};
+  }
+  async function cleanup() {
+    await db.execute(sql`DELETE FROM events WHERE webdb_uid BETWEEN ${B + 100} AND ${B + 999}`);
+    await db.execute(
+      sql`DELETE FROM ingest_runs WHERE feed = 'event_news_grouped' AND generated_at_timestamp BETWEEN ${TS_BASE} AND ${TS_BASE + 999}`,
+    );
+  }
+  beforeAll(cleanup);
+  afterAll(cleanup);
+
+  it('legt neue gelöschte oder verborgene Datensätze nicht an, auch mit Flags als String', async () => {
+    const r = await night([
+      raw(101),
+      raw(102, { title: 'test event', deleted: 1 }),
+      raw(103, { title: 'Entwurf', hidden: '1' }),
+      raw(104, { title: 'Kopie', deleted: '1', hidden: '1' }),
+    ]);
+    expect(r.status).toBe('applied');
+    expect(await existing([101, 102, 103, 104])).toEqual([101]);
+    expect(await inView('event_scoring_candidates', [101, 102, 103, 104])).toEqual([101]);
+    expect(await report(ts)).toMatchObject({
+      imported: 1,
+      parsed: 4,
+      withdrawn: [
+        { uid: B + 102, state: 'deleted', action: 'not_created', title: 'test event' },
+        { uid: B + 103, state: 'hidden', action: 'not_created', title: 'Entwurf' },
+        { uid: B + 104, state: 'deleted', action: 'not_created', title: 'Kopie' },
+      ],
+    });
+  });
+
+  it('markiert ein bekanntes Event, statt es zu löschen, und holt es mit einem sichtbaren Datensatz zurück', async () => {
+    // Nacht 1: zwei sichtbare Events. 112 wird danach in-chat bewertet und gepitcht.
+    await night([raw(111), raw(112)]);
+    await db.execute(sql`
+      UPDATE events SET event_score = 0.473, analysis_status = 'analyzed',
+             reasoning = 'in-chat', decision = 'pitch'
+       WHERE webdb_uid = ${B + 112}`);
+    expect(await inView('event_scoring_candidates', [111, 112])).toEqual([111]);
+    expect(await inList([111, 112])).toEqual([111, 112]);
+    expect(await inCalendar([111, 112])).toEqual([111, 112]);
+
+    // Nacht 2: der Export liefert beide noch einmal, zurückgezogen.
+    const r2 = await night([raw(111, { hidden: 1 }), raw(112, { deleted: '1' })]);
+    expect(r2.status).toBe('applied');
+    expect(await existing([111, 112])).toEqual([111, 112]);
+    expect(await inView('event_scoring_candidates', [111, 112])).toEqual([]);
+    expect(await inView('event_rescore_pool', [111, 112])).toEqual([]);
+    expect(await inList([111, 112])).toEqual([]);
+    expect(await inCalendar([111, 112])).toEqual([]);
+    const kept = await db.execute<Record<string, unknown>>(sql`
+      SELECT webdb_uid, typo3_state, event_score, reasoning, decision
+        FROM events WHERE webdb_uid IN (${B + 111}, ${B + 112}) ORDER BY webdb_uid`);
+    expect([...kept]).toEqual([
+      { webdb_uid: B + 111, typo3_state: 'hidden', event_score: null, reasoning: null, decision: 'undecided' },
+      { webdb_uid: B + 112, typo3_state: 'deleted', event_score: 0.473, reasoning: 'in-chat', decision: 'pitch' },
+    ]);
+    expect(await report(ts)).toMatchObject({
+      imported: 0,
+      updated: 0,
+      parsed: 2,
+      withdrawn: [
+        { uid: B + 111, state: 'hidden', action: 'marked' },
+        { uid: B + 112, state: 'deleted', action: 'marked' },
+      ],
+    });
+
+    // Nacht 3: derselbe Export-Inhalt noch einmal ändert nichts.
+    await night([raw(111, { hidden: 1 }), raw(112, { deleted: '1' })]);
+    expect((await report(ts)).withdrawn).toMatchObject([
+      { uid: B + 111, action: 'unchanged' },
+      { uid: B + 112, action: 'unchanged' },
+    ]);
+
+    // Nacht 4: beide wieder sichtbar. 111 ist zurück im Pool, 112 behält Bewertung und Pitch.
+    await night([raw(111), raw(112)]);
+    expect(await inView('event_scoring_candidates', [111, 112])).toEqual([111]);
+    expect(await inView('event_rescore_pool', [111, 112])).toEqual([111, 112]);
+    expect(await inList([111, 112])).toEqual([111, 112]);
+    expect(await inCalendar([111, 112])).toEqual([111, 112]);
+    const restored = await db.execute<Record<string, unknown>>(sql`
+      SELECT webdb_uid, typo3_state, event_score, decision
+        FROM events WHERE webdb_uid IN (${B + 111}, ${B + 112}) ORDER BY webdb_uid`);
+    expect([...restored]).toEqual([
+      { webdb_uid: B + 111, typo3_state: 'active', event_score: null, decision: 'undecided' },
+      { webdb_uid: B + 112, typo3_state: 'active', event_score: 0.473, decision: 'pitch' },
+    ]);
+    expect(await report(ts)).toMatchObject({ updated: 2, restored: [B + 111, B + 112] });
+  });
+
+  it('meldet unbekannte Exportfelder im Journal und übernimmt den Rest', async () => {
+    const r = await night([raw(121, { url: 'https://www.oeaw.ac.at/x', sys_language_uid: 1 })]);
+    expect(r.status).toBe('applied');
+    expect(await existing([121])).toEqual([121]);
+    expect(await report(ts)).toMatchObject({ unknown_fields: ['sys_language_uid', 'url'] });
   });
 });

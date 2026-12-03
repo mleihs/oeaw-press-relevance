@@ -273,8 +273,10 @@ PROD_DB_TUNNEL=1 node scripts/event-candidates.mjs --target=prod --limit=25
 ```
 
 Die View `event_scoring_candidates` liefert nur **zukünftige** Events
-(`event_at >= now()`) ohne Score. Vergangene unbewertete Events bleiben liegen,
-sie haben keine Presserelevanz mehr. `content` ist HTML-bereinigt.
+(`event_at >= now()`) ohne Score, die in TYPO3 sichtbar sind
+(`typo3_state = 'active'`, seit 2026-12-03). Vergangene unbewertete Events
+bleiben liegen, sie haben keine Presserelevanz mehr. In TYPO3 gelöschte oder
+verborgene Events fallen ganz heraus. `content` ist HTML-bereinigt.
 
 Nach einem neuen WebDB-Import erst
 `PROD_DB_TUNNEL=1 npm run sync-events -- --target=prod --yes` fahren (der

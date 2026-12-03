@@ -50,6 +50,10 @@ export const events = pgTable("events", {
 	// spaeterer Feed-Lauf soll den Marker NICHT stillschweigend auf 'feed'
 	// drehen — sonst verschwindet genau die Information, die ihn wertvoll macht.
 	discoveredVia: text("discovered_via").default('feed').notNull(),
+	// Status laut TYPO3-Export (Migration 20261203000001): 'active', 'hidden'
+	// oder 'deleted'. Nur 'active' steht in Pool, Liste und Kalender. Der Feed
+	// markiert (markWithdrawnEvents), upsertEvents setzt zurück auf 'active'.
+	typo3State: text("typo3_state").default('active').notNull(),
 }, (table) => [
 	index("idx_events_decision").using("btree", table.decision.asc().nullsLast().op("text_ops")),
 	index("idx_events_event_at").using("btree", table.eventAt.asc().nullsLast().op("timestamptz_ops")),
@@ -61,6 +65,7 @@ export const events = pgTable("events", {
 	check("events_lang_check", sql`(lang IS NULL) OR (lang = ANY (ARRAY['de'::text, 'en'::text, 'mul'::text]))`),
 	check("events_analysis_status_check", sql`analysis_status IS NULL OR analysis_status = ANY (ARRAY['pending'::text, 'analyzed'::text, 'failed'::text])`),
 	check("events_discovered_via_check", sql`discovered_via = ANY (ARRAY['feed'::text, 'webdb_dump'::text])`),
+	check("events_typo3_state_check", sql`typo3_state = ANY (ARRAY['active'::text, 'hidden'::text, 'deleted'::text])`),
 	index("idx_events_discovered_via_dump").using("btree", table.eventAt.asc().nullsLast().op("timestamptz_ops")).where(sql`discovered_via = 'webdb_dump'`),
 ]);
 

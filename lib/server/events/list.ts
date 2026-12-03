@@ -57,6 +57,16 @@ function mainNewsExclusion(): SQL {
   return sql`${eventsTable.institute} IS DISTINCT FROM ${MAIN_OEAW_NEWS_INSTITUTE}`;
 }
 
+/** Nur Events, die TYPO3 sichtbar führt (`typo3_state = 'active'`, Migration
+ *  20261203000001). Gelöschte und verborgene bleiben in der Tabelle, aber aus
+ *  Liste, Kalender, Zählern und Filterwerten; die Detailseite bleibt per Link
+ *  erreichbar. Gegenstück der Pool-View event_rescore_pool. Als Literal statt
+ *  Parameter, damit die Parameterliste der Aufrufer gleich bleibt; auch die
+ *  TYPO3-Bridge und die Board-Suche nutzen es. */
+export function typo3ActiveFilter(): SQL {
+  return sql`${eventsTable.typo3State} = 'active'`;
+}
+
 /** Escapes ILIKE wildcards in user input so a literal `%`/`_` matches itself
  *  (mirrors the publications search layer). Also used by the TYPO3 bridge's
  *  event search (lib/server/typo3-bridge/events.ts). */
@@ -92,12 +102,12 @@ function bandFilter(band: EventsBand): SQL {
   }
 }
 
-/** Conditions shared by the list and the calendar: decision-tab scoping,
- *  main-news exclusion, and the optional search / band / institute filters. The
+/** Conditions shared by the list and the calendar: TYPO3 visibility, decision-tab
+ *  scoping, main-news exclusion, and the optional search / band / institute filters. The
  *  base predicate (upcoming vs the visible window) is prepended by each caller,
  *  so the same tabs, toggle and filters drive both surfaces identically. */
 function commonEventFilters(tab: EventsTab, opts: EventsFilterOptions): SQL[] {
-  const parts: SQL[] = [];
+  const parts: SQL[] = [typo3ActiveFilter()];
   if (tab !== 'upcoming') parts.push(eq(eventsTable.decision, tab));
   if (!opts.includeMainNews) parts.push(mainNewsExclusion());
   if (opts.search) {
@@ -176,11 +186,12 @@ export async function getEventsOverview(
   opts: EventsFilterOptions = {},
 ): Promise<EventsOverview> {
   // The tab counts must match the rows the list actually shows, so they share
-  // the same main-news exclusion. `last_synced` (below) deliberately spans the
-  // whole table — it reports sync liveness, not the filtered view.
+  // the same main-news exclusion and TYPO3 filter. `last_synced` (below)
+  // deliberately spans the whole table — it reports sync liveness, not the
+  // filtered view.
   const scope = opts.includeMainNews
-    ? sql`event_at >= NOW()`
-    : sql`event_at >= NOW() AND ${mainNewsExclusion()}`;
+    ? sql`event_at >= NOW() AND ${typo3ActiveFilter()}`
+    : sql`event_at >= NOW() AND ${typo3ActiveFilter()} AND ${mainNewsExclusion()}`;
   const filterUpcoming = (extra?: ReturnType<typeof sql>) =>
     extra
       ? sql<number>`COUNT(*) FILTER (WHERE ${scope} AND ${extra})::int`
@@ -218,7 +229,7 @@ export async function getEventsOverview(
 export async function getUpcomingInstitutes(
   opts: EventsFilterOptions = {},
 ): Promise<string[]> {
-  const parts: SQL[] = [upcomingFilter(), isNotNull(eventsTable.institute)];
+  const parts: SQL[] = [upcomingFilter(), typo3ActiveFilter(), isNotNull(eventsTable.institute)];
   if (!opts.includeMainNews) parts.push(mainNewsExclusion());
   const rows = await db
     .selectDistinct({ institute: eventsTable.institute })

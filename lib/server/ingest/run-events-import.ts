@@ -3,9 +3,16 @@
 // dort werfen. Server-only ist über boundaries-Lint + DB-Zugriff gesichert.
 import { and, desc, eq, lt, sql } from 'drizzle-orm';
 import { db, ingestRuns } from '@/lib/server/db';
-import { upsertEvents } from '@/lib/server/events/sync';
+import {
+  markWithdrawnEvents,
+  upsertEvents,
+  type WithdrawnApplyResult,
+} from '@/lib/server/events/sync';
 import { fetchJsonExport } from './fetch-export';
-import { parseEventNewsGrouped } from './adapters/typo3-events-json';
+import {
+  parseEventNewsGrouped,
+  type ParsedEventExport,
+} from './adapters/typo3-events-json';
 
 // Wiederverwendbarer Runner für den TYPO3-Events-JSON-Export (event_news_grouped,
 // Redmine #4165). Extrahiert aus scripts/import-events-json.ts, damit CLI-Wrapper
@@ -35,6 +42,14 @@ import { parseEventNewsGrouped } from './adapters/typo3-events-json';
 // alarmierten, montags 6 von 6 — der Montags-Export deckt das Wochenende ab, an
 // dem niemand Events einpflegt. Die Unterscheidung kann nicht aus EINER Nacht
 // kommen; sie kommt jetzt aus der Serie und aus dem Zeitstempel.
+//
+// NACHTRAG 2026-12-03 (deleted/hidden): der Adapter trennt gelöschte und
+// verborgene Datensätze ab. Sie werden nie angelegt; ein bekanntes Event
+// markiert markWithdrawnEvents in derselben Transaktion wie der Upsert, und
+// ein späterer sichtbarer Datensatz holt es zurück. `parsed` zählt beide Arten:
+// auch ein Export, der nur Zurückgezogenes trägt, ist geliefert, nicht leer.
+// Unbekannte Feldnamen landen im Journal und als Warnung im Lauf (degraded,
+// kein Alarm), statt still zu verschwinden.
 
 const DEFAULT_URL =
   'https://www.oeaw.ac.at/fileadmin/exports/event_news_grouped.json';
@@ -62,8 +77,17 @@ export interface EventsImportResult {
   status: 'applied' | 'skipped' | 'failed';
   imported: number;
   updated: number;
-  /** Events, die der Adapter aus dem Feed gewonnen hat. */
+  /** Datensätze, die der Adapter lesen konnte: sichtbare plus zurückgezogene
+   *  (deleted/hidden). 0 heißt „Export leer". */
   parsed: number;
+  /** Davon gelöscht oder verborgen (deleted = 1 oder hidden = 1). */
+  withdrawn: number;
+  /** Bekannte Events, die dieser Lauf als hidden/deleted markiert hat. */
+  marked: number;
+  /** Zurückgezogene Datensätze ohne Zeile bei uns: nicht angelegt. */
+  notCreated: number;
+  /** Markierte Events, die der Lauf wieder sichtbar gemacht hat. */
+  restored: number;
   /** Adapter-Drops (kein verwertbares Startdatum). */
   droppedNoStart: number;
   /** Adapter-Drops (webdb_uid doppelt im selben Batch). */
@@ -71,9 +95,63 @@ export interface EventsImportResult {
   institutes: string[];
   generatedAt: string | null;
   generatedAtTimestamp: number | null;
+  /** Feldnamen in Events, die der Adapter nicht kennt. */
+  unknownFields: string[];
+  /** Unbekannte Schlüssel außerhalb der Events (Pfade wie `data.*.news`). */
+  unknownKeys: string[];
+  /** Für classifyRun: nicht fatal, der Lauf gilt dann als degraded. */
+  warnings: string[];
   /** Begründung für skipped/failed. */
   reason?: string;
   durationMs: number;
+}
+
+/** Warnungen eines sonst sauberen Laufs. Zurückgezogene Events sind keine:
+ *  sie zu markieren ist Normalbetrieb, sie stehen im Journal. */
+export function feedWarnings(
+  p: Pick<ParsedEventExport, 'unknownFields' | 'unknownKeys' | 'unreadableFlags'>,
+): string[] {
+  const warnings: string[] = [];
+  if (p.unknownFields.length > 0) {
+    warnings.push(
+      `Unbekannte Felder im Export, nicht übernommen: ${p.unknownFields.join(', ')}`,
+    );
+  }
+  if (p.unknownKeys.length > 0) {
+    warnings.push(`Unbekannte Struktur im Export: ${p.unknownKeys.join(', ')}`);
+  }
+  if (p.unreadableFlags.length > 0) {
+    warnings.push(
+      `deleted/hidden nicht lesbar, als sichtbar übernommen: uid ${p.unreadableFlags.join(', ')}`,
+    );
+  }
+  return warnings;
+}
+
+/** Nur befüllte Schlüssel ins Journal: eine Nacht ohne Besonderheiten hat
+ *  denselben Report wie vor dem 03.12. */
+function parseReport(p: ParsedEventExport): Record<string, unknown> {
+  return {
+    ...(p.unknownFields.length > 0 ? { unknown_fields: p.unknownFields } : {}),
+    ...(p.unknownKeys.length > 0 ? { unknown_keys: p.unknownKeys } : {}),
+    ...(p.unreadableFlags.length > 0 ? { unreadable_flags: p.unreadableFlags } : {}),
+  };
+}
+
+/** Je zurückgezogenem Datensatz, was der Lauf getan hat. Der Titel steht dabei,
+ *  weil die DB ein nie angelegtes Event nicht kennt. */
+function withdrawnReport(r: WithdrawnApplyResult): Record<string, unknown> {
+  const rows = [
+    ...r.marked.map((w) => ({ ...w, action: 'marked' })),
+    ...r.unchanged.map((w) => ({ ...w, action: 'unchanged' })),
+    ...r.notCreated.map((w) => ({ ...w, action: 'not_created' })),
+  ].map(({ webdbUid, state, title, action }) => ({
+    uid: webdbUid,
+    state,
+    action,
+    title: title.trim().slice(0, 80),
+  }));
+  return rows.length > 0 ? { withdrawn: rows } : {};
 }
 
 export async function runEventsImport(
@@ -84,17 +162,28 @@ export async function runEventsImport(
   const t0 = Date.now();
 
   const json = opts.json ?? (await fetchJsonExport(url));
-  const { events, skipped, duplicates, institutes, generatedAt, generatedAtTimestamp } =
-    parseEventNewsGrouped(json as Parameters<typeof parseEventNewsGrouped>[0]);
+  const parsedExport = parseEventNewsGrouped(
+    json as Parameters<typeof parseEventNewsGrouped>[0],
+  );
+  const { events, withdrawn, skipped, duplicates, institutes, generatedAt, generatedAtTimestamp } =
+    parsedExport;
+  const parsed = events.length + withdrawn.length;
 
   const base = {
     feed: EVENTS_FEED,
-    parsed: events.length,
+    parsed,
+    withdrawn: withdrawn.length,
+    marked: 0,
+    notCreated: 0,
+    restored: 0,
     droppedNoStart: skipped,
     duplicates,
     institutes,
     generatedAt,
     generatedAtTimestamp,
+    unknownFields: parsedExport.unknownFields,
+    unknownKeys: parsedExport.unknownKeys,
+    warnings: feedWarnings(parsedExport),
     durationMs: 0,
   };
   const finish = (
@@ -107,7 +196,7 @@ export async function runEventsImport(
   // fängt damit genau den Ausfall vom 2026-06-26 auch im Dry-Run.
   if (opts.dryRun) {
     const verdict =
-      events.length === 0
+      parsed === 0
         ? classifyEmptyFeed({
             droppedNoStart: skipped,
             generatedAtTimestamp,
@@ -151,8 +240,8 @@ export async function runEventsImport(
       }
     }
 
-    // Kein verwertbares Event: klassifizieren statt pauschal Alarm schlagen.
-    if (events.length === 0) {
+    // Kein verwertbarer Datensatz: klassifizieren statt pauschal Alarm schlagen.
+    if (parsed === 0) {
       const emptyStreak = await countEmptyStreak(tx, generatedAtTimestamp);
       const verdict = classifyEmptyFeed({
         droppedNoStart: skipped,
@@ -175,6 +264,9 @@ export async function runEventsImport(
           // 2026-09-02 sind es ARBEITSNÄCHTE, sie kann also hinter der Zahl
           // der Kalendernächte zurückbleiben.
           empty_streak: verdict.streak,
+          // Gerade ein leerer Export mit fremder Struktur (data.*.<neu>)
+          // soll im Journal stehen.
+          ...parseReport(parsedExport),
         },
       });
       return finish({
@@ -186,8 +278,11 @@ export async function runEventsImport(
       });
     }
 
-    // Upsert (Drizzle, ADR-0019) + Journal — atomar in derselben Transaktion.
-    const { imported, updated } = await upsertEvents(events, tx);
+    // Upsert (Drizzle, ADR-0019) + Markieren + Journal — atomar in derselben
+    // Transaktion. Die Listen sind disjunkt (der Adapter dedupliziert über
+    // beide), die Reihenfolge ist deshalb gleichgültig.
+    const { imported, updated, restored } = await upsertEvents(events, tx);
+    const typo3 = await markWithdrawnEvents(withdrawn, tx);
     await journal(tx, {
       status: 'applied',
       generatedAtTimestamp,
@@ -196,10 +291,13 @@ export async function runEventsImport(
       report: {
         imported,
         updated,
-        parsed: events.length,
+        parsed,
         dropped_no_start: skipped,
         duplicates,
         institutes,
+        ...withdrawnReport(typo3),
+        ...(restored.length > 0 ? { restored } : {}),
+        ...parseReport(parsedExport),
         ...(opts.reapply ? { reapplied: true } : {}),
       },
     });
@@ -208,6 +306,9 @@ export async function runEventsImport(
       status: 'applied',
       imported,
       updated,
+      marked: typo3.marked.length,
+      notCreated: typo3.notCreated.length,
+      restored: restored.length,
     });
   });
 }

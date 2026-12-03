@@ -46,6 +46,12 @@ describe('bridgeEventFilter', () => {
   it('ignoriert eine leere Suche', () => {
     expect(render(bridgeEventFilter({ q: '   ' })).sql).not.toContain('ilike');
   });
+
+  it('zeigt in TYPO3 gelöschte oder verborgene Events nie, auch nicht mit includeAll', () => {
+    for (const opts of [{}, { includeAll: true }]) {
+      expect(render(bridgeEventFilter(opts)).sql).toContain(`"events"."typo3_state" = 'active'`);
+    }
+  });
 });
 
 describe('toIso', () => {

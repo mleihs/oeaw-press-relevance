@@ -28,6 +28,10 @@ Filter applied at the source (all four conditions ANDed):
 At sync time (2026-05-26) the live WebDB held 10.697 event rows total,
 241 of them upcoming.
 
+The nightly JSON feed (`event_news_grouped`) is not filtered this way: it
+carries `deleted` and `hidden` on every record. Until 2026-12-03 the import
+ignored both. See "TYPO3 state (deleted/hidden)" below.
+
 ## Target schema
 
 One Postgres table `events`. Defined across three migrations:
@@ -50,7 +54,8 @@ and `20260526000003_events_information.sql` (TYPO3 sidebar block).
 | `decision` TEXT CHECK | Mirrors `publications.decision`: `undecided`/`pitch`/`hold`/`skip`. |
 | `decided_at` TIMESTAMPTZ | Auto-managed by `trg_events_decided_at_sync` (reuses the publications trigger function). |
 | `flag_notes` JSONB | `[{by, note, at}, ...]` — same shape as `publications.flag_notes`. |
-| `synced_at` TIMESTAMPTZ | Stamped on every UPSERT. |
+| `synced_at` TIMESTAMPTZ | Stamped on every UPSERT, and when the feed marks a row (not by the backfill script). |
+| `typo3_state` TEXT CHECK | `active` / `hidden` / `deleted`, default `active` (migration `20261203000001_events_typo3_state.sql`). Only `active` rows appear in pool, list, calendar and bridge. See "TYPO3 state (deleted/hidden)". |
 | `created_at` TIMESTAMPTZ | First-INSERT timestamp; never updated. |
 
 ### URL cascade detail
@@ -156,6 +161,41 @@ Turning it on later affects only rows the import touches from then on. Events
 whose text was replaced while it was `'never'` keep their old score until they
 are re-scored by hand (`/bewerten`, `apply --force`). `sync-smoke.test.ts`
 covers all three values against Postgres.
+
+### TYPO3 state (deleted/hidden)
+
+Fix of 2026-12-03. The JSON feed carries `deleted` and `hidden` (0/1, sometimes
+as strings). The adapter (`parseEventNewsGrouped`) splits each export into
+visible events and withdrawn records; the runner applies both in one
+transaction:
+
+| Record in the feed | Effect |
+|---|---|
+| visible, uid unknown | inserted as before, `typo3_state = 'active'` |
+| visible, uid known | updated as before; a marked row goes back to `active` (`restored` in the report) |
+| deleted or hidden, uid unknown | **not created** (`not_created` in the report) |
+| deleted or hidden, uid known | **marked**, not deleted: `typo3_state` = `deleted` (wins over hidden) or `hidden` (`markWithdrawnEvents`). Score, decision and notes stay. |
+
+Marked rows drop out of everything that reads "current events":
+`event_rescore_pool` / `event_scoring_candidates`, the list and calendar
+(`typo3ActiveFilter()` in `lib/server/events/list.ts`), the TYPO3 bridge list,
+the landing count, the board picker and the scored-sibling lookup. The detail
+page stays reachable by id and shows a chip "in TYPO3 gelöscht" or
+"in TYPO3 verborgen".
+
+Any visible record brings a row back, whether from the feed or a dump
+(`upsertEvents` sets `active`; the dump filters `deleted`/`hidden` at the
+source). Because the feed is a creation delta that brings each uid once, a dump
+with `--refresh` is the realistic way back; `import-events-from-dump.ts` lists
+marked rows the dump sees as visible. The flip side: an event that is hidden
+when created and published later arrives only via a dump now. Before the fix
+it arrived at once, as a visible event, even if it never went live.
+
+Rows created before the fix: `scripts/backfill-events-typo3-state.ts` replays
+the archived exports (`/data/coolify/backups/oeaw-exports/`) through the same
+adapter and marks the rows the fixed import would have marked. Dry run by
+default (read-only transaction); a guard skips rows a later import touched.
+Logic and tests: `lib/server/events/typo3-state-backfill.ts`.
 
 ## Maintainer workflow
 

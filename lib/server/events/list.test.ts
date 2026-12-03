@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
-import { filtersForEventsTab } from './list';
+import { filtersForEventsCalendar, filtersForEventsTab } from './list';
 import { EVENTS_TAB_VALUES, isEventsTab } from '@/lib/shared/events-filter';
 
 // Render a Drizzle filter to its parameterized text + params without a DB, so
@@ -80,5 +80,21 @@ describe('filtersForEventsTab — list filters (F)', () => {
     expect(
       render(filtersForEventsTab('upcoming', { includeMainNews: true })).params,
     ).not.toContain('OEAW - Home');
+  });
+});
+
+// deleted/hidden (Fix 2026-12-03): in TYPO3 gelöschte oder verborgene Events
+// stehen weder in der Liste noch im Kalender, in keinem Tab und auch nicht
+// mit eingeblendeten Zentralseiten-News.
+describe('TYPO3-Status in Liste und Kalender', () => {
+  const ACTIVE = `"events"."typo3_state" = 'active'`;
+
+  it.each(EVENTS_TAB_VALUES)('Liste, Tab %s', (tab) => {
+    expect(render(filtersForEventsTab(tab, { includeMainNews: true })).sql).toContain(ACTIVE);
+  });
+
+  it('Kalender', () => {
+    const window = { fromInstant: '2026-12-01T00:00:00Z', toInstant: '2027-01-01T00:00:00Z' };
+    expect(render(filtersForEventsCalendar(window, 'upcoming', { includeMainNews: true })).sql).toContain(ACTIVE);
   });
 });
