@@ -38,6 +38,7 @@ function makeEvent(overrides: Partial<Event> = {}): Event {
     synced_at: '2026-06-01T00:00:00Z',
     created_at: '2026-06-01T00:00:00Z',
     discovered_via: 'feed',
+    typo3_state: 'active',
     ...overrides,
   };
 }

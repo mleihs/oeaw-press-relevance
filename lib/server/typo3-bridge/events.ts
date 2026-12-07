@@ -1,7 +1,7 @@
 import 'server-only';
 import { and, asc, eq, gte, ilike, ne, or, sql, type SQL } from 'drizzle-orm';
 import { db, events as eventsTable, eventTypo3Drafts } from '@/lib/server/db';
-import { likeEscape } from '@/lib/server/events/list';
+import { likeEscape, typo3ActiveFilter } from '@/lib/server/events/list';
 import { sanitizeEventInformation } from '@/lib/server/events/html-utils';
 import { narrowLang } from '@/lib/server/events/to-api';
 import { isDecision, type EventLang } from '@/lib/shared/types';
@@ -21,12 +21,13 @@ export interface BridgeListOptions {
 export const BRIDGE_LIST_LIMIT = 1000;
 
 /**
- * WHERE-Klausel der Liste: anstehend (`event_at >= now()`), ohne Skip außer
+ * WHERE-Klausel der Liste: anstehend (`event_at >= now()`), in TYPO3 sichtbar
+ * (gelöschte und verborgene nie, auch nicht mit includeAll), ohne Skip außer
  * mit includeAll, und `q` als Teilstring (ILIKE, Wildcards entschärft) auf
  * Titel, Teaser oder Institut. Rein, damit der Test sie ohne DB rendern kann.
  */
 export function bridgeEventFilter(opts: BridgeListOptions = {}): SQL {
-  const parts: SQL[] = [gte(eventsTable.eventAt, sql`NOW()`)];
+  const parts: SQL[] = [gte(eventsTable.eventAt, sql`NOW()`), typo3ActiveFilter()];
   if (!opts.includeAll) parts.push(ne(eventsTable.decision, 'skip'));
   const q = (opts.q ?? '').trim().slice(0, 100);
   if (q) {

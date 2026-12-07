@@ -136,4 +136,27 @@ describe('POST /api/ingest/run — autorisierter Lauf', () => {
     expect(runEnrichmentImport).toHaveBeenCalledTimes(1);
     expect(body.feeds.event_news_grouped.status).toBe('applied');
   });
+
+  it('unbekannte Felder im Events-Export: angewandt, degraded, kein Alarm', async () => {
+    runEventsImport.mockResolvedValueOnce({
+      feed: 'event_news_grouped',
+      status: 'applied',
+      imported: 1,
+      updated: 0,
+      parsed: 2,
+      withdrawn: 1,
+      marked: 0,
+      notCreated: 1,
+      restored: 0,
+      reason: undefined,
+      warnings: ['Unbekannte Felder im Export, nicht übernommen: url'],
+      durationMs: 5,
+    });
+
+    const body = await (await POST(req(`Bearer ${SECRET}`))).json();
+    expect(body.ok).toBe(true);
+    expect(body.degraded).toBe(true);
+    expect(body.summary).toContain('event_news_grouped: Unbekannte Felder im Export');
+    expect(body.feeds.event_news_grouped).toMatchObject({ withdrawn: 1, notCreated: 1 });
+  });
 });

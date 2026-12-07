@@ -65,6 +65,17 @@ async function main(): Promise<void> {
     `[import-events-json] parsed=${result.parsed} droppedNoStart=${result.droppedNoStart} ` +
       `duplicates=${result.duplicates}`,
   );
+  // deleted/hidden (Fix 2026-12-03): uids und Titel stehen im Journal.
+  if (result.withdrawn > 0 || result.restored > 0) {
+    console.log(
+      `[import-events-json] deleted/hidden im Export: ${result.withdrawn}` +
+        (dryRun
+          ? ' (Trockenlauf: Abgleich mit der DB entfällt)'
+          : ` · markiert ${result.marked} · nicht angelegt ${result.notCreated}` +
+            ` · zurückgeholt ${result.restored}`),
+    );
+  }
+  for (const w of result.warnings) console.log(`[import-events-json] Warnung: ${w}`);
   console.log(
     `[import-events-json] ${result.status} in ${result.durationMs}ms: ` +
       `imported=${result.imported} updated=${result.updated}` +

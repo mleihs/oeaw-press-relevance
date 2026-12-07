@@ -69,7 +69,18 @@ const h = vi.hoisted(() => {
   };
 });
 
-const upsertMock = vi.fn(async (..._args: unknown[]) => ({ imported: 2, updated: 1 }));
+const upsertMock = vi.fn(async (..._args: unknown[]) => ({
+  imported: 2,
+  updated: 1,
+  restored: [] as number[],
+}));
+type Withdrawn = { webdbUid: number; state: 'hidden' | 'deleted'; title: string };
+const emptyMark = () => ({
+  marked: [] as Withdrawn[],
+  unchanged: [] as Withdrawn[],
+  notCreated: [] as Withdrawn[],
+});
+const markMock = vi.fn(async (..._args: unknown[]) => emptyMark());
 
 vi.mock('@/lib/server/db', async () => {
   const schema = await vi.importActual<typeof import('@/lib/server/db/schema')>(
@@ -88,6 +99,7 @@ vi.mock('@/lib/server/db', async () => {
 
 vi.mock('@/lib/server/events/sync', () => ({
   upsertEvents: (...args: unknown[]) => upsertMock(...(args as [])),
+  markWithdrawnEvents: (...args: unknown[]) => markMock(...(args as [])),
 }));
 
 import {
@@ -129,7 +141,9 @@ function exportJson(
 beforeEach(() => {
   h.reset();
   upsertMock.mockClear();
-  upsertMock.mockResolvedValue({ imported: 2, updated: 1 });
+  upsertMock.mockResolvedValue({ imported: 2, updated: 1, restored: [] });
+  markMock.mockClear();
+  markMock.mockResolvedValue(emptyMark());
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
 });
@@ -334,6 +348,107 @@ describe('runEventsImport', () => {
     const r = await runEventsImport({ json: exportJson([]), dryRun: true });
     expect(r.status).toBe('skipped');
     expect(h.transactionCalls).toBe(0);
+  });
+});
+
+// deleted/hidden (Fix 2026-12-03): der Runner verteilt sichtbare und
+// zurückgezogene Datensätze auf upsertEvents und markWithdrawnEvents, beide im
+// selben tx, und schreibt das Ergebnis ins Journal.
+describe('runEventsImport — deleted/hidden und unbekannte Felder', () => {
+  const visible = { uid: 1, title: 'Vortrag', datetime: 1900000000 };
+  const deleted = { uid: 2, title: 'test event', datetime: 1900000000, deleted: 1, hidden: 0 };
+  const hidden = { uid: 3, title: 'Entwurf', datetime: 1900000000, deleted: '0', hidden: '1' };
+
+  it('upsertet nur Sichtbares und markiert Zurückgezogenes im selben tx', async () => {
+    markMock.mockResolvedValue({
+      ...emptyMark(),
+      marked: [{ webdbUid: 3, state: 'hidden', title: 'Entwurf' }],
+      notCreated: [{ webdbUid: 2, state: 'deleted', title: 'test event' }],
+    });
+    upsertMock.mockResolvedValue({ imported: 0, updated: 1, restored: [1] });
+
+    const r = await runEventsImport({ json: exportJson([visible, deleted, hidden]) });
+
+    expect(r.status).toBe('applied');
+    expect(r.parsed).toBe(3);
+    expect(r).toMatchObject({ withdrawn: 2, marked: 1, notCreated: 1, restored: 1 });
+
+    const [upserted, upsertTx] = upsertMock.mock.calls[0] as [Array<{ webdbUid: number }>, unknown];
+    expect(upserted.map((e) => e.webdbUid)).toEqual([1]);
+    expect(upsertTx).toBe(h.tx);
+    const [withdrawn, markTx] = markMock.mock.calls[0] as [Withdrawn[], unknown];
+    expect(withdrawn).toEqual([
+      { webdbUid: 2, state: 'deleted', title: 'test event' },
+      { webdbUid: 3, state: 'hidden', title: 'Entwurf' },
+    ]);
+    expect(markTx).toBe(h.tx);
+
+    expect(h.journalInserts[0].report).toMatchObject({
+      parsed: 3,
+      withdrawn: [
+        { uid: 3, state: 'hidden', action: 'marked', title: 'Entwurf' },
+        { uid: 2, state: 'deleted', action: 'not_created', title: 'test event' },
+      ],
+      restored: [1],
+    });
+  });
+
+  it('ein Export nur mit Zurückgezogenem ist geliefert, nicht leer', async () => {
+    const r = await runEventsImport({ json: exportJson([deleted]) });
+
+    expect(r.status).toBe('applied');
+    expect(r.parsed).toBe(1);
+    expect(markMock).toHaveBeenCalledOnce();
+    expect(h.journalInserts[0]).toMatchObject({ status: 'applied' });
+    expect(h.journalInserts[0].report).toMatchObject({ parsed: 1 });
+    // Er bricht damit auch die Leer-Serie (report.parsed !== '0').
+    expect(h.journalInserts[0].report).not.toHaveProperty('reason');
+  });
+
+  it('eine normale Nacht hat denselben Report wie vor dem Fix', async () => {
+    await runEventsImport({ json: exportJson([visible]) });
+    expect(Object.keys(h.journalInserts[0].report as object).sort()).toEqual(
+      ['dropped_no_start', 'duplicates', 'imported', 'institutes', 'parsed', 'updated'],
+    );
+  });
+
+  it('meldet unbekannte Felder im Journal und als Warnung', async () => {
+    const r = await runEventsImport({
+      json: exportJson([{ ...visible, url: 'https://x', sys_language_uid: 0 }]),
+    });
+
+    expect(r.status).toBe('applied');
+    expect(r.unknownFields).toEqual(['sys_language_uid', 'url']);
+    expect(r.warnings).toEqual([
+      'Unbekannte Felder im Export, nicht übernommen: sys_language_uid, url',
+    ]);
+    expect(h.journalInserts[0].report).toMatchObject({
+      unknown_fields: ['sys_language_uid', 'url'],
+    });
+  });
+
+  it('schreibt eine fremde Struktur auch beim leeren Export ins Journal', async () => {
+    const json = {
+      meta: { generated_at_timestamp: GEN_TS, generated_at_readable: 'fixture' },
+      data: { GMI: { items: [visible] } },
+    } as unknown as EventNewsGroupedExport;
+
+    const r = await runEventsImport({ json });
+
+    expect(r.status).toBe('skipped');
+    expect(r.warnings).toEqual(['Unbekannte Struktur im Export: data.*.items']);
+    expect(h.journalInserts[0].report).toMatchObject({
+      reason: 'no_new_events',
+      unknown_keys: ['data.*.items'],
+    });
+  });
+
+  it('dry-run zählt Zurückgezogenes, ohne die DB anzufassen', async () => {
+    const r = await runEventsImport({ json: exportJson([visible, hidden]), dryRun: true });
+
+    expect(r).toMatchObject({ status: 'applied', parsed: 2, withdrawn: 1, marked: 0 });
+    expect(h.transactionCalls).toBe(0);
+    expect(markMock).not.toHaveBeenCalled();
   });
 });
 
