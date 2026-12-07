@@ -385,6 +385,7 @@ export async function searchReferenceTargets(
       SELECT id, title, event_at AS date, event_score AS score, decision
       FROM events
       WHERE lower(title) LIKE ${pattern} ESCAPE '\\'
+        AND typo3_state = 'active'
       ORDER BY event_at DESC
       LIMIT ${limit}`);
     return [...rows].map(suggestionFromRow);

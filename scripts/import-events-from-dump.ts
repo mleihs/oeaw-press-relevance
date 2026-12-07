@@ -138,9 +138,17 @@ async function main(): Promise<void> {
     .filter((e) =>
       !instituteFilter || (e.institute ?? '').toLowerCase().includes(instituteFilter));
 
-  const known = await db.select({ uid: eventsTable.webdbUid }).from(eventsTable);
+  const known = await db
+    .select({ uid: eventsTable.webdbUid, typo3State: eventsTable.typo3State })
+    .from(eventsTable);
   const knownUids = new Set(known.map((r) => r.uid));
   const neu = normalized.filter((e) => !knownUids.has(e.webdbUid));
+  // Bei uns als gelöscht/verborgen markiert, im Dump aber sichtbar (der Dump
+  // filtert deleted/hidden an der Quelle): TYPO3 hat das Event inzwischen
+  // freigegeben. Der Export liefert es nicht noch einmal (Delta über crdate),
+  // zurück kommt es nur über --refresh.
+  const markiert = new Set(known.filter((r) => r.typo3State !== 'active').map((r) => r.uid));
+  const wiederSichtbar = normalized.filter((e) => markiert.has(e.webdbUid));
 
   if (refresh) {
     const { inArray } = await import('drizzle-orm');
@@ -190,6 +198,9 @@ async function main(): Promise<void> {
         }
         geaendert.push(`${feld}: ${kurz(unserWert)} → ${kurz(dumpWert)}`);
       }
+      // Siehe `wiederSichtbar` oben: upsertEvents setzt typo3_state auf
+      // 'active' zurück. Kostet keinen Score (kein RESCORE_FIELD).
+      if (row.typo3State !== 'active') geaendert.push(`typo3_state: ${row.typo3State} → active`);
       if (geaendert.length === 0) continue;
       zuSchreiben.push(merged);
       // Ein vorhandener Score gehoert zum ALTEN Inhalt. Aendert sich etwas
@@ -254,6 +265,13 @@ async function main(): Promise<void> {
   for (const e of neu) {
     console.log(`  uid ${String(e.webdbUid).padEnd(7)} ${e.eventAt.slice(0, 16)}  ` +
       `[${e.institute ?? '—'}] ${e.title.trim().slice(0, 70)}`);
+  }
+  if (wiederSichtbar.length > 0) {
+    console.log(
+      `\n${wiederSichtbar.length} Events sind bei uns als gelöscht/verborgen markiert, ` +
+      'im Dump aber sichtbar. Zurückholen mit --refresh: ' +
+      wiederSichtbar.map((e) => e.webdbUid).join(', '),
+    );
   }
   if (!neu.length) return;
 

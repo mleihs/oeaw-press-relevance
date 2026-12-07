@@ -61,6 +61,17 @@ export function EventDetail({ event }: { event: Event }) {
             </Badge>
           ))}
           <DecisionBadge decision={event.decision} vocabulary="events" />
+          {event.typo3_state !== 'active' && (
+            // Gelöscht oder verborgen laut TYPO3-Export: die Zeile bleibt, ist
+            // aber aus Liste, Kalender und Bewertungspool genommen. Erreichbar
+            // nur noch per Link (Board-Karte, Lesezeichen).
+            <span
+              className="rounded-full bg-warning-tint px-2 py-[2px] text-2xs font-semibold text-warning-ink"
+              title="Steht nicht mehr in Liste, Kalender und Bewertungspool. Liefert der Export das Event wieder sichtbar, ist es von selbst zurück."
+            >
+              {event.typo3_state === 'deleted' ? 'in TYPO3 gelöscht' : 'in TYPO3 verborgen'}
+            </span>
+          )}
         </div>
         <h1 className="text-2xl font-bold leading-tight">{event.title}</h1>
         {event.teaser && (

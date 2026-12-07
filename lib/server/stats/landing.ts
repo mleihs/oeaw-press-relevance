@@ -36,7 +36,7 @@ async function computeLandingStats(): Promise<LandingStats> {
   }>(sql`
     SELECT
       (SELECT count(*) FROM press_eligible_publications)::int AS scored,
-      (SELECT count(*) FROM events WHERE event_at >= now())::int AS upcoming,
+      (SELECT count(*) FROM events WHERE event_at >= now() AND typo3_state = 'active')::int AS upcoming,
       (SELECT count(*) FROM press_releases WHERE doi IS NOT NULL AND doi <> '')::int AS press
   `);
   const r = rows[0];

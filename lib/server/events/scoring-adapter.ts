@@ -7,7 +7,7 @@
 // selben Tag schon bewerteten Termine (withScoredSiblings, EVENT_TWIN_RULE);
 // alignTwins gleicht die Dimensionen danach exakt an.
 
-import { and, asc, isNotNull, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, isNotNull, sql, type SQL } from 'drizzle-orm';
 import { db, events as eventsTable } from '@/lib/server/db';
 import { log } from '@/lib/server/log';
 import { eventScores, markEventsFailed, writeEventEvaluations } from '@/lib/server/scoring/persist';
@@ -136,6 +136,9 @@ async function withScoredSiblings(items: EventRow[]): Promise<EventCandidate[]> 
     .where(
       and(
         isNotNull(eventsTable.eventScore),
+        // Ein gelöschter oder verborgener Termin ist kein Maßstab mehr: er
+        // steht nirgends mehr, der Abgleich mit ihm hielte nichts konsistent.
+        eq(eventsTable.typo3State, 'active'),
         // Der Tag als Text: ein date[]-Parameter scheitert in postgres-js
         // (kein Serializer, „Received an instance of Array"), text[] und uuid[] nicht.
         sql`to_char(${eventsTable.eventAt} AT TIME ZONE 'Europe/Vienna', 'YYYY-MM-DD') = ANY(${sql.param(days)}::text[])`,

@@ -3,6 +3,15 @@
 
 import type { Decision, EventLang, FlagNote } from './core';
 
+/** Status eines Events laut TYPO3-Export (Spalte `typo3_state`, Migration
+ *  20261203000001). 'active' = sichtbar; 'hidden' = in TYPO3 verborgen
+ *  (`hidden = 1`); 'deleted' = gelöscht (`deleted = 1`, hidden egal). Nur
+ *  'active' steht in Pool, Liste und Kalender. */
+export type Typo3State = 'active' | 'hidden' | 'deleted';
+
+/** Die beiden Zustände, mit denen der Feed ein Event zurückzieht. */
+export type Typo3WithdrawnState = Exclude<Typo3State, 'active'>;
+
 /** Wire DTO for an OeAW event (Veranstaltungsbetrieb). Drizzle-row → this shape
  *  via `eventRowToApi` in lib/server/events/to-api.ts; consumed by the /events
  *  RSC pages + client calendar/table. Parallel to `Publication`. */
@@ -45,6 +54,9 @@ export interface Event {
    *  News-Ordner dieses Events nicht einsammelt. Liefert der Export es
    *  spaeter doch, faellt der Wert automatisch auf 'feed' zurueck. */
   discovered_via: 'feed' | 'webdb_dump';
+  /** Laut TYPO3-Export; Liste und Kalender zeigen nur 'active', die
+   *  Detailseite (per Link erreichbar) zeigt den Status an. */
+  typo3_state: Typo3State;
 }
 
 // Event-score weighting (Settings → Bewertungs-Gewichtung). The four weights

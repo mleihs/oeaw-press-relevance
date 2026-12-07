@@ -17,6 +17,10 @@ import type { NormalizedEvent } from '@/lib/server/ingest/adapters/typo3-events'
 const h = vi.hoisted(() => {
   const captured: { target?: unknown; set?: Record<string, unknown> } = {};
   let returningRows: Array<{ inserted: boolean }> = [];
+  // SELECT vor dem Upsert (zurückgeholte Events) und in markWithdrawnEvents
+  // (Ist-Zustand). Liefert, was der Test vorgibt.
+  let selectRows: Array<Record<string, unknown>> = [];
+  const updates: Array<{ set: Record<string, unknown>; where: unknown }> = [];
 
   function insertBuilder() {
     const b: Record<string, unknown> = {};
@@ -30,11 +34,39 @@ const h = vi.hoisted(() => {
     return b;
   }
 
+  function selectBuilder() {
+    const b: Record<string, unknown> = {};
+    b.from = () => b;
+    b.where = () => Promise.resolve(selectRows);
+    return b;
+  }
+
+  function updateBuilder() {
+    const entry: { set: Record<string, unknown>; where: unknown } = { set: {}, where: undefined };
+    const b: Record<string, unknown> = {};
+    b.set = (s: Record<string, unknown>) => {
+      entry.set = s;
+      return b;
+    };
+    b.where = (w: unknown) => {
+      entry.where = w;
+      updates.push(entry);
+      return Promise.resolve();
+    };
+    return b;
+  }
+
   return {
     captured,
+    updates,
     insertBuilder,
+    selectBuilder,
+    updateBuilder,
     setReturning(rows: Array<{ inserted: boolean }>) {
       returningRows = rows;
+    },
+    setSelect(rows: Array<Record<string, unknown>>) {
+      selectRows = rows;
     },
   };
 });
@@ -45,16 +77,21 @@ vi.mock('@/lib/server/db', async () => {
   );
   return {
     ...schema,
-    db: { insert: vi.fn(() => h.insertBuilder()) },
+    db: {
+      insert: vi.fn(() => h.insertBuilder()),
+      select: vi.fn(() => h.selectBuilder()),
+      update: vi.fn(() => h.updateBuilder()),
+    },
   };
 });
 
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
-import { BODYTEXT_RESCORE, upsertEvents } from './sync';
+import { BODYTEXT_RESCORE, markWithdrawnEvents, upsertEvents } from './sync';
 import { db, events } from '@/lib/server/db';
 
 const insertSpy = vi.mocked(db.insert);
+const updateSpy = vi.mocked(db.update);
 
 function makeEvent(overrides: Partial<NormalizedEvent> = {}): NormalizedEvent {
   return {
@@ -96,6 +133,9 @@ const CONTENT_SET_COLUMNS = [
   // per Dump gefundene Zeile; ein Dump-Import laesst den Wert stehen. Siehe
   // den eigenen Test weiter unten.
   'discoveredVia',
+  // TYPO3-Status (Migration 20261203000001): jede Zeile im Upsert ist laut
+  // Quelle sichtbar, der Upsert holt ein markiertes Event also zurück.
+  'typo3State',
 ];
 
 // LLM-analysis columns present in the SET list but ONLY as a guarded reset:
@@ -136,9 +176,12 @@ const PROTECTED_COLUMNS = [
 
 beforeEach(() => {
   insertSpy.mockClear();
+  updateSpy.mockClear();
   h.captured.set = undefined;
   h.captured.target = undefined;
+  h.updates.length = 0;
   h.setReturning([]);
+  h.setSelect([]);
 });
 
 describe('upsertEvents — maintainer/score-column protection', () => {
@@ -271,12 +314,86 @@ describe('upsertEvents — inserted/updated accounting (xmax = 0)', () => {
       makeEvent({ webdbUid: 4 }),
       makeEvent({ webdbUid: 5 }),
     ]);
-    expect(res).toEqual({ imported: 2, updated: 3 });
+    expect(res).toEqual({ imported: 2, updated: 3, restored: [] });
   });
 
   it('short-circuits on empty input without touching the database', async () => {
     const res = await upsertEvents([]);
-    expect(res).toEqual({ imported: 0, updated: 0 });
+    expect(res).toEqual({ imported: 0, updated: 0, restored: [] });
     expect(insertSpy).not.toHaveBeenCalled();
+  });
+});
+
+// deleted/hidden (Fix 2026-12-03). Die SQL-Semantik prüft sync-smoke.test.ts
+// gegen Postgres; hier nur der Vertrag der beiden Funktionen.
+describe('TYPO3-Status: upsertEvents holt zurück, markWithdrawnEvents markiert', () => {
+  const dialect = new PgDialect();
+  const render = (v: unknown) => dialect.sqlToQuery(v as SQL);
+
+  it('upsertEvents setzt typo3_state für Feed und Dump auf active', async () => {
+    for (const source of ['feed', 'webdb_dump'] as const) {
+      h.setReturning([{ inserted: false }]);
+      await upsertEvents([makeEvent()], undefined, source);
+      expect(render(h.captured.set?.typo3State).sql).toBe("'active'");
+    }
+  });
+
+  it('upsertEvents meldet die vorher markierten uids als restored', async () => {
+    h.setSelect([{ uid: 2 }]);
+    h.setReturning([{ inserted: false }, { inserted: false }]);
+    const res = await upsertEvents([makeEvent({ webdbUid: 1 }), makeEvent({ webdbUid: 2 })]);
+    expect(res).toEqual({ imported: 0, updated: 2, restored: [2] });
+  });
+
+  it('markWithdrawnEvents trennt neu markiert, schon markiert und unbekannt', async () => {
+    h.setSelect([
+      { uid: 10, state: 'active' },
+      { uid: 11, state: 'hidden' },
+      { uid: 12, state: 'hidden' },
+    ]);
+    const res = await markWithdrawnEvents([
+      { webdbUid: 10, state: 'hidden', title: 'Entwurf' },
+      { webdbUid: 11, state: 'hidden', title: 'schon verborgen' },
+      { webdbUid: 12, state: 'deleted', title: 'jetzt gelöscht' },
+      { webdbUid: 13, state: 'deleted', title: 'test event' },
+    ]);
+    expect(res.marked.map((w) => w.webdbUid)).toEqual([10, 12]);
+    expect(res.unchanged.map((w) => w.webdbUid)).toEqual([11]);
+    expect(res.notCreated.map((w) => w.webdbUid)).toEqual([13]);
+
+    // Nie ein INSERT: ein unbekanntes Event entsteht nicht.
+    expect(insertSpy).not.toHaveBeenCalled();
+    // Ein UPDATE je Zustand, nur bekannte uids, synced_at mitgestempelt.
+    expect(h.updates).toHaveLength(2);
+    const [hidden, deleted] = h.updates;
+    expect(hidden.set.typo3State).toBe('hidden');
+    expect(render(hidden.where).params).toEqual([10, 11]);
+    expect(deleted.set.typo3State).toBe('deleted');
+    expect(render(deleted.where).params).toEqual([12]);
+    expect(hidden.set).toHaveProperty('syncedAt');
+  });
+
+  it('markWithdrawnEvents ohne touchSyncedAt schreibt nur echte Änderungen, ohne synced_at', async () => {
+    h.setSelect([
+      { uid: 10, state: 'active' },
+      { uid: 11, state: 'hidden' },
+    ]);
+    await markWithdrawnEvents(
+      [
+        { webdbUid: 10, state: 'hidden', title: 'a' },
+        { webdbUid: 11, state: 'hidden', title: 'b' },
+      ],
+      undefined,
+      { touchSyncedAt: false },
+    );
+    expect(h.updates).toHaveLength(1);
+    expect(h.updates[0].set).toEqual({ typo3State: 'hidden' });
+    expect(render(h.updates[0].where).params).toEqual([10]);
+  });
+
+  it('markWithdrawnEvents ohne Eingabe fasst die DB nicht an', async () => {
+    const res = await markWithdrawnEvents([]);
+    expect(res).toEqual({ marked: [], unchanged: [], notCreated: [] });
+    expect(updateSpy).not.toHaveBeenCalled();
   });
 });

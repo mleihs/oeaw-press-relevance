@@ -84,7 +84,15 @@ export const POST = withApiError(
         imported: r.imported,
         updated: r.updated,
         parsed: r.parsed,
+        // deleted/hidden im Export (Fix 2026-12-03): markiert, nicht angelegt,
+        // zurückgeholt. Details mit uids im Journal (ingest_runs.report).
+        withdrawn: r.withdrawn,
+        marked: r.marked,
+        notCreated: r.notCreated,
+        restored: r.restored,
         reason: r.reason,
+        // Unbekannte Exportfelder: Lauf degraded, kein Alarm.
+        warnings: r.warnings,
         durationMs: r.durationMs,
       };
     } catch (err) {

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Pulls events that still need an in-chat relevance score: FUTURE events
-// (event_at >= now) with event_score IS NULL. Mirrors the publication
+// (event_at >= now), visible in TYPO3 (typo3_state = 'active'), with
+// event_score IS NULL. Mirrors the publication
 // `session-pipeline.ts candidates` flow, but for events. Output is JSON with
 // the full content fields, so the scoring session can evaluate straight from it.
 //
@@ -21,7 +22,8 @@ const limit = limitFlag ? parseInt(limitFlag.split('=')[1], 10) : null;
 
 const client = await connectDb({ target });
 try {
-  // Kanonische Kandidaten-View (event_at >= now AND event_score IS NULL) —
+  // Kanonische Kandidaten-View (event_at >= now AND typo3_state = 'active'
+  // AND event_score IS NULL) —
   // eine Wahrheit, geteilt mit lib/server/events/analyze.ts und der Status-Kachel.
   const { rows } = await client.query(
     `SELECT id, webdb_uid, title, teaser, bodytext, event_information,
