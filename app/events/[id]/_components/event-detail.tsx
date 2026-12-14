@@ -26,14 +26,24 @@ import {
   formatEventEndTail,
   isSameLocalDay,
 } from '@/app/events/_lib/event-format';
-import { sanitizeEventInformation } from '@/lib/server/events/html-utils';
+import {
+  sanitizeEventBodytext,
+  sanitizeEventInformation,
+} from '@/lib/server/events/html-utils';
 import { decodeHtmlBlock } from '@/lib/shared/html-utils';
 import { EventAnalysisCard } from './event-analysis-card';
 import type { Event } from '@/lib/shared/types';
 
+// Typografie für die beiden TYPO3-RTE-Felder (Beschreibung, Informationen),
+// beide serverseitig gesäubert. `prose` kommt aus dem Typografie-Plugin des
+// Fumadocs-Presets (app/globals.css), die Varianten ziehen es enger.
+const RTE_CLASS =
+  'prose prose-sm max-w-none text-sm leading-relaxed [&_h3]:text-sm [&_h3]:font-medium [&_h3]:mt-3 [&_h3]:mb-1 [&_h4]:text-sm [&_h4]:font-medium [&_h4]:mt-3 [&_h4]:mb-1 [&_h5]:text-sm [&_h5]:font-medium [&_h5]:mt-3 [&_h5]:mb-1 [&_h6]:text-xs [&_h6]:font-medium [&_h6]:mt-3 [&_h6]:mb-1 [&_p]:my-1 [&_ul]:my-1 [&_a]:text-emerald-700 [&_a]:underline dark:[&_a]:text-emerald-400';
+
 export function EventDetail({ event }: { event: Event }) {
   const start = new Date(event.event_at);
   const end = event.event_end_at ? new Date(event.event_end_at) : null;
+  const sanitizedBody = sanitizeEventBodytext(event.bodytext);
   const sanitizedInfo = event.event_information
     ? sanitizeEventInformation(event.event_information)
     : null;
@@ -141,28 +151,29 @@ export function EventDetail({ event }: { event: Event }) {
       <EventAnalysisCard event={event} />
 
       <div className="grid gap-6 md:grid-cols-[1fr_320px]">
-        {event.bodytext && (
+        {sanitizedBody && (
           <Card>
             <CardContent className="p-5">
               <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground mb-3">
                 Beschreibung
               </h2>
-              <div className="whitespace-pre-wrap text-sm leading-relaxed">
-                {decodeHtmlBlock(event.bodytext)}
-              </div>
+              <div
+                className={RTE_CLASS}
+                dangerouslySetInnerHTML={{ __html: sanitizedBody }}
+              />
             </CardContent>
           </Card>
         )}
 
         {sanitizedInfo && (
-          <Card className={event.bodytext ? '' : 'md:col-span-2'}>
+          <Card className={sanitizedBody ? '' : 'md:col-span-2'}>
             <CardContent className="p-5 space-y-2">
               <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground flex items-center gap-1.5">
                 <Info className="h-3.5 w-3.5" />
                 Informationen
               </h2>
               <div
-                className="prose prose-sm max-w-none text-sm leading-relaxed [&_h3]:text-sm [&_h3]:font-medium [&_h3]:mt-3 [&_h3]:mb-1 [&_h4]:text-sm [&_h4]:font-medium [&_h4]:mt-3 [&_h4]:mb-1 [&_h5]:text-sm [&_h5]:font-medium [&_h5]:mt-3 [&_h5]:mb-1 [&_h6]:text-xs [&_h6]:font-medium [&_h6]:mt-3 [&_h6]:mb-1 [&_p]:my-1 [&_ul]:my-1 [&_a]:text-emerald-700 [&_a]:underline dark:[&_a]:text-emerald-400"
+                className={RTE_CLASS}
                 dangerouslySetInnerHTML={{ __html: sanitizedInfo }}
               />
             </CardContent>

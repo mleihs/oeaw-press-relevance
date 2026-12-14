@@ -44,7 +44,7 @@ and `20260526000003_events_information.sql` (TYPO3 sidebar block).
 | `id` UUID PK | App-side row identifier (`gen_random_uuid()`). |
 | `webdb_uid` INT UNIQUE | `tx_news_domain_model_news.uid` — natural key for UPSERT. |
 | `title`, `teaser`, `url`, `lang` | Editorial fields from TYPO3. `url` is the cascade result `externalurl → tx_heborssnewsimporter_externalid → internalurl → null` (no fake oeaw.ac.at fallback). |
-| `bodytext` TEXT | Full TYPO3 RTE output. Rich-text (often HTML). Rendered only on the detail page — list queries never select it. The detail page strips HTML to plain text via `stripHtml()`. Since the export of 2026-11-27 (first on wwwt1) the JSON feed carries it too, trimmed by the adapter. For GMI talks it is a "Date: …, Speaker: …, Host: …" summary in both sources. The feed replaces a dump text with its own (user decision 2026-11-27), but never clears it and never replaces it with the same text in another form. A bodytext change does **not** re-score for now, see "Re-scoring on bodytext". |
+| `bodytext` TEXT | Full TYPO3 RTE output. Rich-text (often HTML). Rendered only on the detail page — list queries never select it. The detail page shows it as sanitised HTML via `sanitizeEventBodytext()`, see "Maintainer workflow". Since the export of 2026-11-27 (first on wwwt1) the JSON feed carries it too, trimmed by the adapter. For GMI talks it is a "Date: …, Speaker: …, Host: …" summary in both sources. The feed replaces a dump text with its own (user decision 2026-11-27), but never clears it and never replaces it with the same text in another form. A bodytext change does **not** re-score for now, see "Re-scoring on bodytext". |
 | `event_information` TEXT | TYPO3 sidebar block (`tx_news_domain_model_news.event_information`). Often contains canonical address, Zoom link, organiser, contact email, invitation-download link. Rendered on the detail page after server-side sanitisation via `lib/server/events/sanitize-event-info.ts` (a safelist of `<a>`, `<p>`, `<br>`, `<h3-6>`, `<ul>`, `<ol>`, `<li>`, `<strong>`, `<em>` — links forced to `target=_blank rel=noopener`). |
 | `event_at` TIMESTAMPTZ | From `tx_news_domain_model_news.datetime` (UNIX seconds → TIMESTAMPTZ). |
 | `event_end_at` TIMESTAMPTZ | From `event_end`; null when 0. |
@@ -223,12 +223,21 @@ intentionally lighter than the publications-side `<DecisionToolbar>`
 (no snooze, no rationale, no MeisterTask push, no session
 lazy-create) — the event triage doesn't need that surface area.
 
-The detail page renders `bodytext` as plain text via a server-side
-`stripHtml()` (entity decoding + tag removal, preserves `<p>` and
-`<br>` as paragraph/line breaks). No `dangerouslySetInnerHTML`, no
-XSS surface. If a future requirement needs structured HTML
-(links, lists), swap in a sanitiser like DOMPurify rather than
-loosening this path.
+The detail page renders `bodytext` as sanitised HTML (since
+2026-12-14): `sanitizeEventBodytext()` in `lib/server/events/html-utils.ts`
+runs sanitize-html on the server with the same tag safelist as
+`event_information` (paragraphs, headings, lists, bold/italic, sub/sup,
+links) and the shared anchor policy (`target="_blank"
+rel="noopener noreferrer"`, only http/https/mailto/tel). A link the
+browser can't open (t3://page, t3://file, relative, javascript:) keeps
+its text and loses only the link; the sidebar instead drops such
+download icons entirely. A text with no visible content left
+(`<p>&nbsp;</p>`) gets no card. Before, the page stripped bodytext to
+plain text (`decodeHtmlBlock`). Since the feed export of 2026-12-02 brings
+real announcements, that lost their links, bold labels and list bullets.
+Checked against all 308 bodytexts in prod on 2026-12-14: the visible text
+is identical to the plain-text version, 192 links are now clickable, and
+65 TYPO3-internal ones stay plain text.
 
 ## Auth + read path
 

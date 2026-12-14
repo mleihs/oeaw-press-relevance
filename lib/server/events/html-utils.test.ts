@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { sanitizeEventInformation } from './html-utils';
+import { sanitizeEventBodytext, sanitizeEventInformation } from './html-utils';
 
 // `stripHtmlToText` was consolidated into `decodeHtmlBlock`
 // (lib/shared/html-utils.ts) — see that module's test file for its
@@ -123,5 +123,80 @@ describe('sanitizeEventInformation — XSS hardening', () => {
   it('survives empty/whitespace-only input', () => {
     expect(sanitizeEventInformation('')).toBe('');
     expect(sanitizeEventInformation('   ')).toBe('   ');
+  });
+});
+
+// Shapes taken from real bodytexts in prod (feed since 2026-12-02: seminar
+// announcements with bold labels; older dump texts with t3:// buttons and GMI
+// Eckdaten lines). Names and URLs are placeholders.
+describe('sanitizeEventBodytext', () => {
+  it('keeps the structure of a feed text: paragraphs, bold labels, lists', () => {
+    const out = sanitizeEventBodytext(
+      '<p><strong>Zeitraum:</strong> 05.09.-09.09.2027&nbsp;</p>\r\n' +
+        '<p><strong>Kurzbeschreibung:</strong></p>\r\n' +
+        '<ul><li>Vorträge</li><li>Workshops</li></ul>',
+    );
+    expect(out).toContain('<p><strong>Zeitraum:</strong> 05.09.-09.09.2027');
+    expect(out).toContain('<p><strong>Kurzbeschreibung:</strong></p>');
+    expect(out).toContain('<ul><li>Vorträge</li><li>Workshops</li></ul>');
+  });
+
+  it('keeps sub/sup, as the plain-text path did with its Unicode digits', () => {
+    expect(sanitizeEventBodytext('<p>Auf 5.000 m<sup>2</sup> mit CO<sub>2</sub></p>')).toBe(
+      '<p>Auf 5.000 m<sup>2</sup> mit CO<sub>2</sub></p>',
+    );
+  });
+
+  it('keeps openable links, forces a new tab and drops TYPO3 classes', () => {
+    expect(
+      sanitizeEventBodytext(
+        '<p><a class="extern-icon" href="https://example.org/materials/" target="_blank">Past events</a></p>',
+      ),
+    ).toBe(
+      '<p><a href="https://example.org/materials/" target="_blank" rel="noopener noreferrer">Past events</a></p>',
+    );
+    expect(sanitizeEventBodytext('<a href="mailto:a@b.c">a@b.c</a>')).toContain('href="mailto:a@b.c"');
+    expect(sanitizeEventBodytext('<a href="https://example.org/?a=1&amp;b=2">x</a>')).toContain(
+      'href="https://example.org/?a=1&amp;b=2"',
+    );
+  });
+
+  it('unlinks t3://, relative and fragment links but keeps their text', () => {
+    expect(
+      sanitizeEventBodytext(
+        '<p>Bitte um <a class="btn btn-primary" href="t3://page?uid=30032">Anmeldung</a>, ' +
+          'siehe <a href="t3://file?uid=421855">Programm</a>, <a href="/de/x">hier</a> und <a href="#top">oben</a>.</p>',
+      ),
+    ).toBe('<p>Bitte um <span>Anmeldung</span>, siehe <span>Programm</span>, <span>hier</span> und <span>oben</span>.</p>');
+  });
+
+  it('unlinks script hrefs and strips scripts, handlers and images', () => {
+    expect(
+      sanitizeEventBodytext(
+        '<p onclick="alert(1)">x <a href="javascript:alert(1)">klick</a> <a href=" data:text/html,x">daten</a>' +
+          '<img src="x" onerror="alert(2)"><script>alert(3)</script></p>',
+      ),
+    ).toBe('<p>x <span>klick</span> <span>daten</span></p>');
+  });
+
+  it('drops RTE attributes and unknown tags, keeping their text', () => {
+    expect(
+      sanitizeEventBodytext(
+        '<p class="text-center" style="color:red">Einladung</p><div>Text</div><table><tr><td>Zelle</td></tr></table>',
+      ),
+    ).toBe('<p>Einladung</p>TextZelle');
+  });
+
+  it('keeps GMI Eckdaten lines as they are', () => {
+    const eckdaten =
+      'Date: 2027-01-11, Time: 12:30:00, Speaker: MUSTER Anna (Host)<br />BEISPIEL Paul (Host), Location: Lecture Hall';
+    expect(sanitizeEventBodytext(eckdaten)).toBe(eckdaten);
+  });
+
+  it('returns null when nothing visible is left', () => {
+    expect(sanitizeEventBodytext(null)).toBeNull();
+    expect(sanitizeEventBodytext('')).toBeNull();
+    expect(sanitizeEventBodytext('<p>&nbsp;</p>\r\n<p><br /></p>')).toBeNull();
+    expect(sanitizeEventBodytext('<a href="t3://file?uid=1"></a><script>x</script>')).toBeNull();
   });
 });
