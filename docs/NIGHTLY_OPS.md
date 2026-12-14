@@ -291,6 +291,19 @@ dann nach Fehlerklasse:
 Not-Aus: `SCORING_NIGHTLY_ENABLED=false` in Coolify; der Wrapper schließt den
 Check-in dann ok und meldet `DISABLED`.
 
+Pause bis zu einem Stichtag: `SCORING_PAUSED_UNTIL=JJJJ-MM-TT` in
+`/etc/oeaw-press-ingest/env` auf der Box. Bis einschließlich dieses Tages (Wiener
+Datum) endet der Wrapper sofort, ohne die App zu fragen, schließt den Check-in ok
+und meldet `PAUSED`; ab dem Folgetag läuft die Bewertung von selbst wieder. Kein
+Deploy nötig, die Zeile wirkt ab der nächsten Nacht. Ingest, Anreicherung und das
+Embeddings-Netz laufen weiter, Knopf und CLI bleiben nutzbar. Ein Wert in anderem
+Format pausiert nicht und steht als Hinweis im Journal. Folge einer Pause:
+Publikationen bleiben 60 Tage im Pool und kommen danach dran (80 je Nacht), Events
+nur, solange sie in der Zukunft liegen; was während der Pause stattfindet, bleibt
+ohne Score. Gesetzt am 2026-11-18 bis einschließlich 2026-12-12, erneut am
+2026-12-14 bis einschließlich 2026-12-31 (Backup `env.bak-2026-12-14`); ab dem
+2027-01-01 läuft die Nacht wieder von selbst.
+
 ## Env
 
 | Var | Zweck |

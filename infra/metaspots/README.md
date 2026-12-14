@@ -43,7 +43,9 @@ Keine. Alle Zugangsdaten kommen aus `EnvironmentFile`s bzw. `source`-Dateien, di
 **nur** auf der Box liegen und hier bewusst fehlen:
 
 - `/etc/oeaw-press-ingest/env` — `INGEST_CRON_SECRET`, `INGEST_URL`, `INGEST_RESOLVE`,
-  Sentry-DSN-Bestandteile, SMTP-Zugang
+  Sentry-DSN-Bestandteile, SMTP-Zugang; optional `SCORING_PAUSED_UNTIL=JJJJ-MM-TT`
+  (kein Secret: pausiert die Nachtbewertung bis einschließlich dieses Tages, siehe
+  `docs/NIGHTLY_OPS.md`)
 - `/etc/oeaw-press-embeddings/env`
 
 Vor jedem Commit hier gilt: die Dateien tragen Variablenreferenzen, niemals Literale.
