@@ -410,6 +410,25 @@ SELECT count(*) FROM publication_scoring_candidates
 SELECT count(*) FROM event_scoring_candidates;
 ```
 
+## Hilfsskripte (`scripts/inchat/`)
+
+Die Datenbank-Skripte lesen nur, in einer READ-ONLY-Transaktion gegen Prod
+(Tunnel und `PROD_DB_TUNNEL=1` wie in Schritt 0), und schreiben nichts:
+
+| Aufruf | Zweck |
+|---|---|
+| `node scripts/inchat/state.mjs` | Lagebild vor und nach einem Batch: Nachtimport, Anreicherungs-Rückstau, Pools, Kohorte |
+| `node scripts/inchat/meta.mjs <kandidaten.json> [modus]` | Metadaten, Personen (ext = extern), Institute und Zwillinge je Kandidat; Modus `meta`, `twins` oder `both` |
+| `node scripts/inchat/anchors.mjs AG1,AG2 [titelmuster]` | Kalibrierungsanker: nur Titel, Score und Dimensionen der Opus-5-Kohorten, keine Texte; `ANCHOR_LIMIT` setzt die Zahl je AG |
+| `node scripts/inchat/names.mjs <kandidaten.json> <namen.json>` | Eigennamen je Kandidat (Personen, Institute) für die Quell-Ausnahmen von `textcheck` |
+| `node scripts/inchat/q.mjs "SQL" [param]` | eine einzelne Leseabfrage |
+| `node scripts/inchat/verify.mjs <evaluations.json>` | nach dem Schreiben: DB gegen Datei, Score-Invariante, Modell, Status |
+
+Rein lokal läuft `npx tsx scripts/inchat/textcheck.mts <evaluations.json> <kandidaten.json> [namen.json]`.
+Es prüft vor dem Trockenlauf, was `apply` und das Lektorat prüfen: Audit je Datensatz und
+über den Batch, Satzzahlen, Pitchlänge und das Haiku-Gate mit allen drei Zählern. Dazu zeigt
+es Satzanfänge, Wortwiederholungen und die Score-Verteilung.
+
 ## Nicht Teil davon
 
 Der **Altbestand** von rund 3.500 Publikationskandidaten, überwiegend aus 2023,
@@ -419,6 +438,53 @@ ein CLI-Lauf über OpenRouter für 25–40 USD.
 
 ## Historie
 
+- **2026-12-12/14:** 25 Publikationen in einem Batch, Median 0.230, Mittel
+  0.2204, Spanne 0.0875–0.413. Oben ein Buch des VID, das
+  Bevölkerungsforschung in Alltagsfragen zu Pension, Kinderwunsch und
+  Zuwanderung übersetzt (0.413), eine CMC-Studie, nach der junge Menschen in
+  Polen und Tschechien den Zweiten Weltkrieg über den Krieg in der Ukraine neu
+  deuten, in Österreich eher über Gaza (0.378), und ein römisches
+  Ochsenskelett aus Unterkärnten (ÖAI, 0.3215). Unten Begleitmaterial zum
+  Handschriften-Datensatz CENTURIA (ÖAI, 0.0875 und 0.1495) und zwei Fassungen
+  einer Vorsäulen-Studie aus der Proteomik (je 0.115). Einheitliche
+  Dimensionen bekamen zwei Zwillingspaare im Pool (Oxphosom, Vorsäulen) und
+  eine Mathematik-Arbeit, die die Werte ihrer archivierten Preprint-Fassung
+  übernahm (RICAM, 0.198). Geschrieben wurde erst am 14.12., denn am 13.12.
+  lief die erste Nachtbewertung nach der Pause und bewertete den ganzen Pool
+  (48 Publikationen, 39 Events). Die 25 gingen deshalb mit `apply --force`
+  über die Nachtwerte. Die In-Chat-Werte lagen bei 21 von 25 tiefer, im Median
+  um 0.027, die Spitze blieb gleich. Für das Überschreiben sprachen die
+  Zwillinge, die die Nacht uneinheitlich bewertet hatte (Oxphosom 0.226 und
+  0.267), und vier Nacht-Pitches über 1.200 Zeichen. `analysis_cost` dieser
+  Zeilen steht seither auf 0, die Laufkosten bleiben in `scoring_runs`. Der
+  Scratchpad war zwischen den Tagen geleert; die Batch-Datei ließ sich aus dem
+  Sitzungsprotokoll exakt nachbauen und liegt jetzt unter `data/inchat/`
+  (gitignoriert). `haiku-audit` Kohorte 374/374. Pools danach 0/0, Altbestand
+  4.719 und NULL-Zeilen 4.916 unverändert.
+- **2026-12-02:** 40 Publikationen in zwei Batches (25/15), Median 0.254,
+  Mittel 0.2498, Spanne 0.1115–0.424, kein Eintrag über 0.5. Oben das
+  Geschlecht von 521 Mammuts aus alter DNA, nach dem die Knochenansammlungen zu
+  rund 70 % von Weibchen stammen (ÖAI, 0.424), Arthur Schnitzlers Tagebuch und
+  weitere autobiografische Listen im Nachlass (ACDH, 0.4075) und das
+  früheisenzeitliche Gräberfeld von Statzendorf, in dem Frauen und Mädchen
+  unverhältnismäßig oft Gewalt erlitten (0.405). Unten zwei Fassungen einer
+  Grundlagenarbeit zu örtlich begrenzten Messungen in der Quantenfeldtheorie
+  (IQOQI Wien, je 0.1115) und Methodenpapiere des ESI (0.118–0.14). Mit dem
+  Nachtimport vom 27.11. kamen auch ältere Arbeiten ins Fenster, das nach
+  `created_at` zählt: Arbeiten von 2021 und 2023, darunter die
+  Taschenbuchausgabe einer IKW-Monographie, deren Inhalt nur das Vorwort ist
+  (0.243), und ein Datenanhang zu Knochenwerkzeugen aus Kammern-Grubgraben
+  (ÖAI, 0.238). Zwei Zwillinge übernahmen die Dimensionen der schon bewerteten
+  Zeile (Schnitzler, Quantenfeldtheorie); „Stressing about stress“ teilt
+  dagegen nur den Titel mit einem Schwesterpapier ohne Inhalt und bekam eigene
+  Dimensionen. Seit diesem Lauf liegen die Hilfsskripte in `scripts/inchat/`
+  (siehe oben); `textcheck` fing vor dem Trockenlauf einen Fehlalarm des
+  Leak-Musters ab, das „Im Stapel“ in einem Beschichtungs-Pitch als
+  Prozesssprache liest und `apply` abgebrochen hätte. `haiku-audit` Kohorte
+  349/349 (Median 0.234), Invariante 0 Abweichungen über alle 8.630 Scores.
+  Pools danach 0/26: die künftigen Events bleiben auf Wunsch zurückgestellt;
+  Altbestand 4.719 (+1 seit 26.11., vermutlich durch Altkandidaten, die die
+  Nacht angereichert hat), NULL-Zeilen 4.916 unverändert.
 - **2026-11-23 bis 2026-11-26:** 58 Publikationen in drei Batches (25/25/8),
   Median 0.1733, Mittel 0.1974, Spanne 0.0745–0.3705, kein Eintrag über 0.5.
   Den tiefen Median erklärt die Zusammensetzung: ein dichter Fachblock aus ESI
